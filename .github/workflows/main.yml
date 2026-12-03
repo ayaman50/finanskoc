@@ -5,6 +5,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -91,3 +94,11 @@ jobs:
         with:
           name: FinansKoc-Android-APK
           path: build/apk/*.apk
+
+      - name: APK'yi Herkese Acik Surum (Release) Olarak Yayinla
+        run: |
+          cp build/apk/*.apk FinansKoc.apk
+          gh release delete son-surum --yes --cleanup-tag || true
+          gh release create son-surum FinansKoc.apk --title "FinansKoc - son surum (#${{ github.run_number }})" --notes "Fis tarama, PDF ekstre analizi ve aylik rapor (grafik, karsilastirma, PDF/Excel). Dal: ${{ github.ref_name }}" --target "${{ github.sha }}" --latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
