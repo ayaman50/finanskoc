@@ -1,18 +1,34 @@
 [project]
 name = "finanskoc"
 version = "1.0.0"
-description = "Akıllı Mobil Bütçe ve Finans Koçu"
-readme = "README.md"
+description = "Akilli Mobil Butce ve Finans Kocu"
 requires-python = ">=3.9"
 dependencies = [
-    "flet>=0.24.0"
+    "flet==0.28.3",
+    "pypdf",
+    "pillow",
+    "cryptography"
 ]
 
 [tool.flet]
 org = "com.alperen"
-product = "FinansKoç"
+product = "FinansKoc"
 company = "FinansKoc"
 copyright = "Copyright (C) 2026 by Alperen"
 
 [tool.flet.app]
 path = "."
+exclude = [".git", ".github", "build", "apk_uret.yml", "FinansKoc.apk", "icon.png.jfif"]
+
+[tool.flet.android]
+icon = "icon.png"
+
+[tool.flet.ios]
+icon = "icon.png"
+
+[tool.flet.android.permission]
+"android.permission.CAMERA" = true
+"android.permission.READ_EXTERNAL_STORAGE" = true
+"android.permission.WRITE_EXTERNAL_STORAGE" = true
+"android.permission.READ_MEDIA_IMAGES" = true
+"android.permission.INTERNET" = true

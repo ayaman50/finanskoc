@@ -11,8 +11,9 @@ import random
 
 import os
 
-# Veritabanı Dosyası (Android APK ve Masaüstü Tam Uyumlu)
-_STORAGE_DIR = os.environ.get("FLET_APP_STORAGE_DATA") or os.environ.get("FLET_APP_STORAGE_TEMP") or "."
+# Veritabanı Dosyası (Android APK ve Masaüstü Tam Uyumlu - Her zaman uygulama klasörünü baz alır)
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_STORAGE_DIR = os.environ.get("FLET_APP_STORAGE_DATA") or os.environ.get("FLET_APP_STORAGE_TEMP") or _SCRIPT_DIR
 os.makedirs(_STORAGE_DIR, exist_ok=True)
 DB_NAME = os.path.join(_STORAGE_DIR, "budget.db")
 
@@ -104,25 +105,28 @@ pad = SafePadding()
 
 def Button(text=None, **kwargs):
     """Flet 1.0 (ft.Button) ve Flet 0.x (ft.ElevatedButton) evrensel uyumluluk sarmalayıcısı"""
-    if hasattr(ft, "ElevatedButton"):
-        return ft.ElevatedButton(text, **kwargs)
-    elif hasattr(ft, "Button"):
+    import inspect
+    btn_cls = getattr(ft, "ElevatedButton", None) or getattr(ft, "Button", None)
+    if btn_cls is not None:
+        sig_params = inspect.signature(btn_cls.__init__).parameters
+        if "text" in sig_params:
+            return btn_cls(text=text, **kwargs)
         if text is not None and "content" not in kwargs:
             kwargs["content"] = text
-        return ft.Button(**kwargs)
+        return btn_cls(**kwargs)
     return ft.Text(text or "")
 
 def TextButton(text=None, **kwargs):
     """Flet 1.0 ve Flet 0.x TextButton uyumluluk sarmalayıcısı"""
+    import inspect
     if hasattr(ft, "TextButton"):
+        sig_params = inspect.signature(ft.TextButton.__init__).parameters
+        if "text" in sig_params:
+            return ft.TextButton(text=text, **kwargs)
         if text is not None and "content" not in kwargs:
             kwargs["content"] = text
         return ft.TextButton(**kwargs)
-    elif hasattr(ft, "Button"):
-        if text is not None and "content" not in kwargs:
-            kwargs["content"] = text
-        return ft.Button(**kwargs)
-    return ft.Text(text or "")
+    return Button(text=text, **kwargs)
 
 def Option(key, text=None):
     """Flet 1.0 (ft.DropdownOption) ve Flet 0.x (ft.dropdown.Option) uyumluluğu"""
@@ -147,7 +151,7 @@ def init_db():
     conn = sqlite3.connect(DB_NAME)
     cur = conn.cursor()
     
-    # 1. Hesaplar ve Kredi Kartları Tablosu
+    # 1. Hesaplar ve Kredi Kartları Tablosu (Hesap Kesim Günü ve Son Ödeme Günü Destekli)
     cur.execute("""
     CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,32 +159,34 @@ def init_db():
         type TEXT NOT NULL, -- 'Nakit', 'Banka', 'Kredi Kartı'
         balance REAL NOT NULL DEFAULT 0.0,
         total_limit REAL NOT NULL DEFAULT 0.0,
-        current_debt REAL NOT NULL DEFAULT 0.0, -- Taksitler dahil toplam kullanılan (bloke) limit
+        current_debt REAL NOT NULL DEFAULT 0.0, -- Taksitler dahil toplam kullanılan (bloke) limit / güncel borç
         period_debt REAL NOT NULL DEFAULT 0.0,  -- Sadece bu ay ödenecek dönem (ekstre) borcu
+        cutoff_day INTEGER NOT NULL DEFAULT 15, -- Hesap Kesim Günü (1-31)
+        due_day INTEGER NOT NULL DEFAULT 25,    -- Son Ödeme Günü (1-31)
         color TEXT DEFAULT '#2563EB',
         icon TEXT DEFAULT 'account_balance_wallet'
     )
     """)
 
     # Mevcut veritabanı için otomatik kolon yükseltmesi (Migration)
-    try:
-        cur.execute("ALTER TABLE accounts ADD COLUMN total_limit REAL NOT NULL DEFAULT 0.0")
-    except Exception:
-        pass
-    try:
-        cur.execute("ALTER TABLE accounts ADD COLUMN current_debt REAL NOT NULL DEFAULT 0.0")
-    except Exception:
-        pass
-    try:
-        cur.execute("ALTER TABLE accounts ADD COLUMN period_debt REAL NOT NULL DEFAULT 0.0")
-    except Exception:
-        pass
-    # Eski kredi kartlarında bakiye olarak girilmiş değerleri toplam limite aktar, bakiyeyi 0 yap
+    for col_sql in [
+        "ALTER TABLE accounts ADD COLUMN total_limit REAL NOT NULL DEFAULT 0.0",
+        "ALTER TABLE accounts ADD COLUMN current_debt REAL NOT NULL DEFAULT 0.0",
+        "ALTER TABLE accounts ADD COLUMN period_debt REAL NOT NULL DEFAULT 0.0",
+        "ALTER TABLE accounts ADD COLUMN cutoff_day INTEGER NOT NULL DEFAULT 15",
+        "ALTER TABLE accounts ADD COLUMN due_day INTEGER NOT NULL DEFAULT 25",
+    ]:
+        try:
+            cur.execute(col_sql)
+        except Exception:
+            pass
+    # Eski kredi kartlarında bakiye olarak girilmiş değerleri toplam limite aktar, bakiyeyi 0 yap (Limit kesinlikle nakit bakiye değildir)
     cur.execute("""
     UPDATE accounts 
     SET total_limit = balance, current_debt = 0.0, period_debt = 0.0, balance = 0.0 
     WHERE type = 'Kredi Kartı' AND total_limit = 0.0 AND balance > 0.0
     """)
+    cur.execute("UPDATE accounts SET balance = 0.0 WHERE type = 'Kredi Kartı' AND balance != 0.0")
     
     # 2. İşlemler Tablosu (Taksit ve Ortak Harcama Destekli)
     cur.execute("""
@@ -203,7 +209,7 @@ def init_db():
     )
     """)
     
-    # 3. Abonelikler / Düzenli Giderler Tablosu
+    # 3. Abonelikler / Düzenli Giderler Tablosu (Otomatik Ödeme Destekli)
     cur.execute("""
     CREATE TABLE IF NOT EXISTS subscriptions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,9 +218,14 @@ def init_db():
         billing_day INTEGER NOT NULL, -- Ayın kaçıncı günü (1-31)
         category TEXT NOT NULL,
         account_id INTEGER,
+        last_paid_month TEXT DEFAULT '', -- YYYY-MM formatında son otomatik ödeme ayı
         FOREIGN KEY (account_id) REFERENCES accounts(id)
     )
     """)
+    try:
+        cur.execute("ALTER TABLE subscriptions ADD COLUMN last_paid_month TEXT DEFAULT ''")
+    except Exception:
+        pass
     
     # 4. Alacak / Verecek (Ortak Harcama Bölüşümü)
     cur.execute("""
@@ -238,12 +249,53 @@ def init_db():
         icon TEXT DEFAULT 'flag'
     )
     """)
-    
-    # 6. Uygulama Ayarları / Kurulum Durumu
+
+    # 5B. Değerli Maden Takibi (Eski tablo uyumluluğu) ve 5C. Özel Yatırım Varlıkları Portföyü (Hisse, Fon, Kripto, Döviz, Altın/Gümüş, Gayrimenkul vb. - Fiyat Takipsiz, Sadece Miktar/Adet)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS precious_metals (
+        metal_type TEXT PRIMARY KEY,
+        grams REAL NOT NULL DEFAULT 0.0,
+        updated_at TEXT DEFAULT ''
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS custom_investments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,           -- Örn: THYAO Hisse, Eurobond, Gram Altın, Bitcoin, Kira Getirili Daire
+        category TEXT NOT NULL,       -- Örn: Hisse Senedi, Yatırım Fonu, Kripto Varlık, Döviz / Eurobond, Değerli Maden, Gayrimenkul, Diğer Yatırım
+        quantity REAL NOT NULL DEFAULT 0.0,
+        unit TEXT NOT NULL DEFAULT 'Adet', -- Örn: Adet, Lot, Gram, Pay, USD, EUR, Kontrat
+        updated_at TEXT DEFAULT ''
+    )
+    """)
+    # Eğer daha önce precious_metals tablosuna girilmiş > 0 gram altın/gümüş varsa ve custom_investments boşsa otomatik taşı
+    cur.execute("SELECT COUNT(*) FROM custom_investments")
+    if (cur.fetchone()[0] or 0) == 0:
+        cur.execute("SELECT metal_type, grams, updated_at FROM precious_metals WHERE grams > 0")
+        for m_row in cur.fetchall():
+            m_name = f"Gram {m_row[0]}"
+            cur.execute(
+                "INSERT INTO custom_investments (name, category, quantity, unit, updated_at) VALUES (?, 'Değerli Maden (Altın/Gümüş)', ?, 'Gram', ?)",
+                (m_name, float(m_row[1] or 0.0), m_row[2] or "")
+            )
+
+    # 6. Uygulama Ayarları / Kurulum Durumu / Yatırım Havuzu & Gizlilik Modu
     cur.execute("""
     CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
         value TEXT
+    )
+    """)
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('investment_pool_balance', '0.0')")
+    cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('privacy_mode', '0')")
+
+    # 7. FinansKoç Asistan Botu Sohbet Geçmişi Tablosu (Offline NLP & Kalıcı Mesajlar)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS assistant_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender TEXT NOT NULL, -- 'user' veya 'bot'
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
     )
     """)
     
@@ -252,11 +304,11 @@ def init_db():
     seeded = cur.fetchone()
     if not seeded:
         cur.executemany("""
-        INSERT INTO accounts (name, type, balance, total_limit, current_debt, color, icon) VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, cutoff_day, due_day, color, icon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, [
-            ("Cüzdan (Nakit)", "Nakit", 1450.00, 0.0, 0.0, "#10B981", "payments"),
-            ("Garanti BBVA", "Banka", 18500.00, 0.0, 0.0, "#0284C7", "account_balance"),
-            ("İş Bankası Maximum", "Kredi Kartı", 0.0, 30000.00, 1200.00, "#6366F1", "credit_card")
+            ("Cüzdan (Nakit)", "Nakit", 1450.00, 0.0, 0.0, 0.0, 1, 10, "#10B981", "payments"),
+            ("Garanti BBVA", "Banka", 18500.00, 0.0, 0.0, 0.0, 1, 10, "#0284C7", "account_balance"),
+            ("İş Bankası Maximum", "Kredi Kartı", 0.0, 30000.00, 1200.00, 1200.00, 15, 25, "#6366F1", "credit_card")
         ])
         
         cur.executemany("""
@@ -311,9 +363,121 @@ def format_turkish_date(d: datetime.date, include_day_name=True):
         return f"{d.day} {month_name} {d.year}, {day_name}"
     return f"{d.day} {month_name} {d.year}"
 
-# Formatlayıcı Fonksiyonlar
-def format_tl(val):
-    return f"{val:,.2f} ₺".replace(",", "X").replace(".", ",").replace("X", ".")
+# Gizlilik Modu (Maskeleme) ve Formatlayıcı Fonksiyonlar
+PRIVACY_STATE = {"masked": False}
+
+def load_privacy_state():
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM app_settings WHERE key = 'privacy_mode'")
+        row = cur.fetchone()
+        conn.close()
+        PRIVACY_STATE["masked"] = bool(row and str(row[0]) == "1")
+    except Exception:
+        PRIVACY_STATE["masked"] = False
+    return PRIVACY_STATE["masked"]
+
+def set_privacy_state(masked: bool):
+    PRIVACY_STATE["masked"] = bool(masked)
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('privacy_mode', ?)", ("1" if masked else "0",))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+load_privacy_state()
+
+def format_tl(val, force_show=False):
+    if PRIVACY_STATE.get("masked") and not force_show:
+        return "**** ₺"
+    return f"{float(val or 0.0):,.2f} ₺".replace(",", "X").replace(".", ",").replace("X", ".")
+
+def format_gram(val, metal_label="Gram", force_show=False):
+    if PRIVACY_STATE.get("masked") and not force_show:
+        return f"**** {metal_label}".strip()
+    v = round(float(val or 0.0), 4)
+    if v == int(v):
+        num_str = str(int(v))
+    else:
+        num_str = f"{v:.4f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"{num_str} {metal_label}".strip()
+
+def format_asset_quantity(val, unit="Adet", force_show=False):
+    """Kullanıcının girdiği yatırım varlığı miktarını/adetini (TL fiyatı olmadan) formatlar ve gizlilik modunda (****) maskeler."""
+    return format_gram(val, unit, force_show=force_show)
+
+def mask_chat_text_for_privacy(text: str) -> str:
+    """Gizlilik modu açıkken sohbet balonlarındaki geçmiş TL ve varlık miktarlarını **** olarak maskeler."""
+    if not PRIVACY_STATE.get("masked"):
+        return text
+    import re
+    masked = re.sub(r"\d[\d\.,]*\s*(?:₺|TL|tl)", "**** ₺", text)
+    masked = re.sub(
+        r"\d[\d\.,]*\s*(?=(?:Gram|gram|Adet|adet|Lot|lot|Pay|pay|Coin|coin|Birim|birim|USD|EUR|m²)\b)",
+        "**** ",
+        masked
+    )
+    return masked
+
+def get_custom_investments():
+    """Veritabanından kullanıcının eklediği tüm yatırım varlıklarını (Hisse, Fon, Kripto, Döviz, Altın/Gümüş, Gayrimenkul vb.) döndürür."""
+    items = []
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, category, quantity, unit, updated_at FROM custom_investments ORDER BY id DESC")
+        items = [dict(r) for r in cur.fetchall()]
+        conn.close()
+    except Exception:
+        pass
+    return items
+
+def get_precious_metals():
+    """Eski çağrılarla geriye dönük uyumluluk için korunur."""
+    gold_g = 0.0
+    silver_g = 0.0
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("SELECT metal_type, grams FROM precious_metals")
+        for m_type, g_val in cur.fetchall():
+            if m_type == "Altın":
+                gold_g = float(g_val or 0.0)
+            elif m_type == "Gümüş":
+                silver_g = float(g_val or 0.0)
+        conn.close()
+    except Exception:
+        pass
+    return {"gold": max(0.0, gold_g), "silver": max(0.0, silver_g)}
+
+def get_investment_pool_balance() -> float:
+    """Ana harcama bütçesinden ayrılan 'Yatırım İçin Ayrılan Bütçe' havuz tutarını döndürür."""
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM app_settings WHERE key = 'investment_pool_balance'")
+        row = cur.fetchone()
+        conn.close()
+        if row and row[0] is not None:
+            return max(0.0, float(row[0]))
+    except Exception:
+        pass
+    return 0.0
+
+def set_investment_pool_balance(new_val: float):
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', ?)", (str(max(0.0, float(new_val))),))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
 
 def get_db():
     conn = sqlite3.connect(DB_NAME)
@@ -346,25 +510,57 @@ def set_active_date(target_date: datetime.date):
     conn.commit()
     conn.close()
 
+def calculate_days_until_day(target_day: int, ref_date: datetime.date):
+    """
+    Verilen referans tarihten (bugün) itibaren ayın 'target_day' (1-31) gününe
+    kaç gün kaldığını ve tam tarihini hesaplar.
+    """
+    t_day = max(1, min(31, int(target_day or 15)))
+    _, max_curr = calendar.monthrange(ref_date.year, ref_date.month)
+    eff_curr_day = min(t_day, max_curr)
+    candidate = datetime.date(ref_date.year, ref_date.month, eff_curr_day)
+    if candidate >= ref_date:
+        return (candidate - ref_date).days, candidate
+    # Bu ayki gün geçtiyse gelecek ayki günü hesapla
+    ny, nm = (ref_date.year + 1, 1) if ref_date.month == 12 else (ref_date.year, ref_date.month + 1)
+    _, max_next = calendar.monthrange(ny, nm)
+    eff_next_day = min(t_day, max_next)
+    next_candidate = datetime.date(ny, nm, eff_next_day)
+    return (next_candidate - ref_date).days, next_candidate
+
 def main(page: ft.Page):
     page.title = "FinansKoç • Akıllı Mobil Finans Asistanı"
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
     page.spacing = 0
     
-    # Pencere Boyutlandırma
-    try:
-        page.window.width = 440
-        page.window.height = 840
-        page.window.resizable = True
-    except Exception:
-        page.window_width = 440
-        page.window_height = 840
-        page.window_resizable = True
+    # Pencere Boyutlandırma ve Uygulama Simgesi (icon.png / icon.ico)
+    _app_dir = os.path.dirname(os.path.abspath(__file__))
+    _icon_ico = os.path.join(_app_dir, "icon.ico")
+    _icon_png = os.path.join(_app_dir, "icon.png")
+    _chosen_icon = _icon_ico if os.path.exists(_icon_ico) else (_icon_png if os.path.exists(_icon_png) else None)
+
+    if os.environ.get("FLET_PLATFORM") not in ("android", "ios"):
+        try:
+            page.window.width = 440
+            page.window.height = 840
+            page.window.resizable = True
+            if _chosen_icon:
+                page.window.icon = _chosen_icon
+        except Exception:
+            try:
+                page.window_width = 440
+                page.window_height = 840
+                page.window_resizable = True
+                if _chosen_icon:
+                    page.window_icon = _chosen_icon
+            except Exception:
+                pass
 
     # Renk Paleti
     PRIMARY = "#4F46E5"
     ACCENT = "#10B981"
+    GOLD = "#D4AF37"      # Şampanya Altını (FinansKoç Asistan Botu & Lüks Vurgular)
     CARD_BG = "#1E293B"
     TEXT_MUTED = "#94A3B8"
     DANGER = "#EF4444"
@@ -449,49 +645,192 @@ def main(page: ft.Page):
             sb.open = True
             page.update()
 
-    # --- HESAPLAMA MOTORU (Finans Koçu & Takvim Entegreli Günlük Limit) ---
+    # --- 1. OTOMATİK ABONELİK TAKİBİ VE OTOMATİK ÖDEME MOTORU ---
+    def process_due_subscriptions(silent=True):
+        """
+        Ödeme günü (billing_day) gelmiş veya geçmiş olan abonelikleri kontrol eder.
+        Bu ay henüz işlenmemişse tutarı bağlı hesaptan (veya varsayılan nakit/banka hesabından)
+        otomatik düşer ve geçmiş hareketlere 'Otomatik Ödeme' olarak kaydeder.
+        """
+        today = get_active_date()
+        current_ym = today.strftime("%Y-%m")
+        _, max_day_in_month = calendar.monthrange(today.year, today.month)
+
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT * FROM subscriptions
+            WHERE billing_day <= ? AND (last_paid_month IS NULL OR last_paid_month != ?)
+        """, (today.day, current_ym))
+        due_subs = cur.fetchall()
+
+        processed_names = []
+        for s in due_subs:
+            sub_id = s["id"]
+            sub_name = s["name"]
+            sub_amt = float(s["amount"] or 0.0)
+            b_day = min(int(s["billing_day"] or 1), max_day_in_month)
+            pay_date_str = datetime.date(today.year, today.month, b_day).strftime("%Y-%m-%d")
+
+            # Bağlı hesabı bul, yoksa ilk Banka/Nakit hesabını seç
+            acc = None
+            if s["account_id"]:
+                cur.execute("SELECT * FROM accounts WHERE id = ?", (s["account_id"],))
+                acc = cur.fetchone()
+            if not acc:
+                cur.execute("SELECT * FROM accounts WHERE type IN ('Banka', 'Nakit') ORDER BY id ASC LIMIT 1")
+                acc = cur.fetchone()
+            if not acc:
+                cur.execute("SELECT * FROM accounts ORDER BY id ASC LIMIT 1")
+                acc = cur.fetchone()
+
+            acc_id = acc["id"] if acc else None
+            if acc:
+                if acc["type"] == "Kredi Kartı":
+                    cur.execute(
+                        "UPDATE accounts SET current_debt = current_debt + ?, period_debt = period_debt + ? WHERE id = ?",
+                        (sub_amt, sub_amt, acc_id)
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE accounts SET balance = balance - ? WHERE id = ?",
+                        (sub_amt, acc_id)
+                    )
+
+            cur.execute("""
+                INSERT INTO transactions (
+                    account_id, title, amount, category, date, type,
+                    total_installments, installment_index, is_shared, my_share, receivable_amount
+                ) VALUES (?, ?, ?, ?, ?, 'Gider', 1, 1, 0, ?, 0.0)
+            """, (
+                acc_id,
+                f"⚡ Otomatik Ödeme: {sub_name}",
+                sub_amt,
+                "Faturalar & Abonelik",
+                pay_date_str,
+                sub_amt
+            ))
+            cur.execute("UPDATE subscriptions SET last_paid_month = ? WHERE id = ?", (current_ym, sub_id))
+            processed_names.append(f"{sub_name} ({format_tl(sub_amt)})")
+
+        if processed_names:
+            conn.commit()
+        conn.close()
+
+        if processed_names and not silent:
+            notify(f"⚡ Otomatik Ödeme İşlendi: {', '.join(processed_names)}", ACCENT)
+        return processed_names
+
+    # --- 2. AKILLI FİNANS KOÇU & GÜNLÜK HARCAMA LİMİTİ MOTORU ---
     def calculate_coach_metrics():
+        # Önce günü gelen aboneliklerin otomatik ödemelerini işle
+        auto_paid = process_due_subscriptions(silent=True)
+
         conn = get_db()
         cur = conn.cursor()
         
         # Kredi kartı limitleri nakit para / gelir DEĞİLDİR! Sadece Nakit ve Banka bakiyeleri toplanır.
         cur.execute("SELECT SUM(balance) FROM accounts WHERE type IN ('Nakit', 'Banka')")
         liquid_assets = cur.fetchone()[0] or 0.0
+        investment_pool = get_investment_pool_balance()
+        metals = get_precious_metals()
 
-        # Kredi kartı toplam limit ve güncel borç analizi
-        cur.execute("SELECT SUM(total_limit), SUM(current_debt) FROM accounts WHERE type = 'Kredi Kartı'")
-        cc_row = cur.fetchone()
-        total_cc_limit = (cc_row[0] or 0.0) if cc_row else 0.0
-        total_cc_debt = (cc_row[1] or 0.0) if cc_row else 0.0
-        
+        # Kredi kartı toplam limit, güncel borç, dönem borcu, hesap kesim ve son ödeme günleri analizi
+        cur.execute("SELECT id, name, total_limit, current_debt, period_debt, cutoff_day, due_day FROM accounts WHERE type = 'Kredi Kartı'")
+        cc_rows = cur.fetchall()
+        total_cc_limit = 0.0
+        total_cc_debt = 0.0
+        total_cc_period_debt = 0.0
+
         today = get_active_date()
+        current_ym = today.strftime("%Y-%m")
         _, num_days = calendar.monthrange(today.year, today.month)
-        # Ay sonuna kalan gün sayısı (Örn: 31 çeken Ekim ayının 18'inde: 31 - 18 = 13 gün kaldı)
         remaining_days = max(0, num_days - today.day)
         calc_days = max(1, remaining_days)
         month_name = TURKISH_MONTHS[today.month]
-        
-        cur.execute("SELECT SUM(amount) FROM subscriptions WHERE billing_day >= ?", (today.day,))
+
+        cc_schedule_alerts = []
+        urgent_due_debt = 0.0
+        nearest_due_days = None
+
+        for cc in cc_rows:
+            t_lim = float(cc["total_limit"] or 0.0)
+            c_debt = float(cc["current_debt"] or 0.0)
+            p_debt = float(cc["period_debt"] if "period_debt" in cc.keys() and cc["period_debt"] is not None else c_debt)
+            p_debt = min(c_debt, max(0.0, p_debt))
+            eff_debt = p_debt if p_debt > 0 else c_debt
+
+            total_cc_limit += t_lim
+            total_cc_debt += c_debt
+            total_cc_period_debt += eff_debt
+
+            c_day = int(cc["cutoff_day"] if "cutoff_day" in cc.keys() and cc["cutoff_day"] else 15)
+            d_day = int(cc["due_day"] if "due_day" in cc.keys() and cc["due_day"] else 25)
+            days_to_cutoff, next_cutoff_dt = calculate_days_until_day(c_day, today)
+            days_to_due, next_due_dt = calculate_days_until_day(d_day, today)
+
+            if eff_debt > 0:
+                if nearest_due_days is None or days_to_due < nearest_due_days:
+                    nearest_due_days = days_to_due
+                if days_to_due <= 7:
+                    urgent_due_debt += eff_debt
+                if days_to_due == 0:
+                    cc_schedule_alerts.append(
+                        f"🚨 BUGÜN SON ÖDEME GÜNÜ: '{cc['name']}' kartının {format_tl(eff_debt)} borcu bugün (Ayın {d_day}'i) ödenmeli! Gecikme faizi işlememesi için hemen ödeyin."
+                    )
+                elif days_to_due <= 5:
+                    cc_schedule_alerts.append(
+                        f"⏳ Yaklaşan Son Ödeme ({days_to_due} Gün Kaldı): '{cc['name']}' kartının {format_tl(eff_debt)} borcu için son ödeme tarihi {format_turkish_date(next_due_dt, False)}."
+                    )
+                elif days_to_cutoff <= 3:
+                    cc_schedule_alerts.append(
+                        f"✂️ Hesap Kesimine {days_to_cutoff} Gün Kaldı: '{cc['name']}' ekstresi ayın {c_day}'inde kesilecek (Güncel Borç: {format_tl(c_debt)})."
+                    )
+
+        # Sadece bu ay henüz ödenmemiş (günü gelmemiş) abonelikleri bekleyen sabit gider olarak al
+        cur.execute("""
+            SELECT SUM(amount) FROM subscriptions
+            WHERE billing_day > ? AND (last_paid_month IS NULL OR last_paid_month != ?)
+        """, (today.day, current_ym))
         upcoming_subs = cur.fetchone()[0] or 0.0
         
         cur.execute("""
         SELECT SUM(amount) FROM transactions 
         WHERE strftime('%Y-%m', date) = ? AND type = 'Gider'
-        """, (today.strftime("%Y-%m"),))
+        """, (current_ym,))
         month_spent = cur.fetchone()[0] or 0.0
 
-        safe_budget = max(0.0, liquid_assets - upcoming_subs)
-        daily_safe_limit = safe_budget / calc_days
+        # Net Güvenli Bütçe = Kalan Nakit/Banka Parası - Bekleyen Abonelikler - Kredi Kartı Ödenecek Borçları
+        safe_budget = max(0.0, liquid_assets - upcoming_subs - total_cc_period_debt)
+        # Yaklaşan kredi kartı son ödeme tarihi varsa (<= 5 gün) ve nakit kritikse günlük harcama limitini koruyucu modda sıkılaştır
+        effective_horizon_days = calc_days
+        if nearest_due_days is not None and nearest_due_days <= 5 and urgent_due_debt > (liquid_assets * 0.5):
+            effective_horizon_days = max(calc_days, calc_days + 5)
+        daily_safe_limit = safe_budget / effective_horizon_days
 
         cur.execute("""
         SELECT category, SUM(amount) as cat_total 
         FROM transactions 
         WHERE type = 'Gider' AND strftime('%Y-%m', date) = ? 
         GROUP BY category ORDER BY cat_total DESC
-        """, (today.strftime("%Y-%m"),))
+        """, (current_ym,))
         cat_stats = cur.fetchall()
 
         advice_list = []
+        if auto_paid:
+            advice_list.append(f"⚡ Ödeme günü gelen {len(auto_paid)} abonelik ({', '.join(auto_paid)}) otomatik olarak bakiyeden düşüldü ve 'Otomatik Ödeme' olarak işlendi.")
+
+        for alert_msg in cc_schedule_alerts:
+            advice_list.append(alert_msg)
+
+        if total_cc_period_debt > 0:
+            if total_cc_period_debt > liquid_assets:
+                deficit = total_cc_period_debt - liquid_assets
+                advice_list.append(f"🚨 KRİTİK UYARI: Kredi kartı ödenecek borcun ({format_tl(total_cc_period_debt)}), toplam nakit/banka bakiyenden ({format_tl(liquid_assets)}) {format_tl(deficit)} daha fazla! Kart kullanımını hemen durdurmalısın.")
+            else:
+                due_note = f" (En yakın son ödeme: {nearest_due_days} gün sonra)" if nearest_due_days is not None else ""
+                advice_list.append(f"💳 Kredi kartı borcun ({format_tl(total_cc_period_debt)}){due_note} günlük harcama limitinden düşülerek nakit bütçenden koruma altına alındı.")
+
         if cat_stats:
             top_cat = cat_stats[0]
             if top_cat["cat_total"] > (month_spent * 0.35) and month_spent > 0:
@@ -499,21 +838,26 @@ def main(page: ft.Page):
         
         if total_cc_limit > 0 and (total_cc_debt / total_cc_limit) > 0.40:
             utilization_pct = int((total_cc_debt / total_cc_limit) * 100)
-            advice_list.append(f"💳 Kredi kartı limit kullanım oranın %{utilization_pct} ({format_tl(total_cc_debt)} bloke). Kredi notunu korumak için bu oranı %30-40 altında tutman önerilir.")
+            advice_list.append(f"📊 Kredi kartı limit kullanım oranın %{utilization_pct} ({format_tl(total_cc_debt)} güncel borç / {format_tl(max(0.0, total_cc_limit - total_cc_debt))} kalan limit). Kredi notunu korumak için bu oranı %30-40 altında tutman önerilir.")
 
         if upcoming_subs > 0:
-            advice_list.append(f"📅 {month_name} ayı sonuna kadar {format_tl(upcoming_subs)} tutarında sabit ödemen var, bütçeni buna göre koru.")
+            advice_list.append(f"📅 {month_name} ayı sonuna kadar {format_tl(upcoming_subs)} tutarında bekleyen otomatik abonelik ödemen var; güvenli bütçenden ayrıldı.")
         
         if daily_safe_limit > 500:
-            advice_list.append(f"🎯 Harika gidiyorsun! Günlük bütçen gayet rahat ({format_tl(daily_safe_limit)}/gün). Fazlasını hedefine aktarabilirsin.")
+            advice_list.append(f"🎯 Günlük güvenli harcama limitin gayet rahat ({format_tl(daily_safe_limit)}/gün). Artan tutarı birikim hedefine aktarabilirsin.")
         else:
-            advice_list.append(f"⚠️ Dikkat: Kalan {remaining_days} gün için bütçen kısıtlı ({format_tl(daily_safe_limit)}/gün). Acil olmayan harcamaları ertelemeni öneririm.")
+            advice_list.append(f"⚠️ Dikkat: Kalan {remaining_days} gün için güvenli harcama limitin {format_tl(daily_safe_limit)}/gün. Yaklaşan kart ödemeleri ve sabit giderler için acil olmayan harcamaları ertelemeni öneririm.")
 
         conn.close()
         return {
             "liquid_assets": liquid_assets,
+            "investment_pool": investment_pool,
+            "gold_grams": metals["gold"],
+            "silver_grams": metals["silver"],
             "total_cc_limit": total_cc_limit,
             "total_cc_debt": total_cc_debt,
+            "total_cc_period_debt": total_cc_period_debt,
+            "safe_budget": safe_budget,
             "daily_safe_limit": daily_safe_limit,
             "remaining_days": remaining_days,
             "num_days": num_days,
@@ -521,14 +865,574 @@ def main(page: ft.Page):
             "month_name": month_name,
             "upcoming_subs": upcoming_subs,
             "month_spent": month_spent,
+            "nearest_due_days": nearest_due_days,
+            "cc_schedule_alerts": cc_schedule_alerts,
             "advice": advice_list
+        }
+
+    # Flet 1.0: page.update() düz threading.Thread içinden çağrılınca ekrana yansımıyor (oturum bağlamı taşınmıyor).
+    # page.run_thread bağlamı taşır; Flet 0.x'te de mevcut. Yoksa klasik thread'e düşülür.
+    def _is_mobile_platform() -> bool:
+        """Android/iOS APK içinde mi çalışıyoruz? (FLET_PLATFORM veya page.platform)"""
+        if os.environ.get("FLET_PLATFORM") in ("android", "ios"):
+            return True
+        try:
+            plat = getattr(page, "platform", None)
+            plat = getattr(plat, "value", plat)
+            return str(plat or "").lower() in ("android", "ios", "android_tv")
+        except Exception:
+            return False
+
+    def _run_bg(fn, *args):
+        try:
+            if hasattr(page, "run_thread"):
+                page.run_thread(fn, *args)
+                return
+        except Exception:
+            pass
+        import threading
+        threading.Thread(target=fn, args=args, daemon=True).start()
+
+    # --- YARDIMCI: KATEGORİ TAHMİN & SAYI AYRIŞTIRICI (OCR VE EKSTRE ANALİZİ İÇİN) ---
+    # Not: Fiş/ekstre metinleri genelde BÜYÜK HARF gelir ("MARTI", "AKARYAKIT").
+    # Python'da "I".lower() == "i" olduğu için Türkçe karakterleri ASCII'ye katlayıp karşılaştırıyoruz.
+    _TR_FOLD_MAP = str.maketrans({
+        "ı": "i", "İ": "i", "I": "i", "ş": "s", "Ş": "s", "ğ": "g", "Ğ": "g",
+        "ü": "u", "Ü": "u", "ö": "o", "Ö": "o", "ç": "c", "Ç": "c",
+        "â": "a", "Â": "a", "î": "i", "û": "u",
+    })
+
+    def _fold_tr(s) -> str:
+        return str(s or "").translate(_TR_FOLD_MAP).lower()
+
+    import re as _re_mod
+    _CATEGORY_RULES = [
+        ("Market", ["migros", "bim", "a101", "a 101", "sok", "sok market", "carrefour", "carrefoursa", "market", "marketi",
+                    "gida", "file", "bakkal", "supermarket", "macrocenter", "hakmar", "kiler", "manav", "kasap",
+                    "metro gross", "metro grossmarket", "onur market", "happy center", "getir buyuk"]),
+        ("Yeme & İçme", ["starbucks", "kahve", "kahvecisi", "coffee", "restoran", "restaurant", "kafe", "cafe", "burger",
+                         "burger king", "pizza", "dominos", "yemek", "yemeksepeti", "getir", "getir yemek", "trendyol yemek",
+                         "trendyol go", "lokanta", "kebap", "kebab", "doner", "durum", "pastane", "pastanesi", "simit",
+                         "mcdonald", "mcdonalds", "kfc", "popeyes", "tavuk dunyasi", "baklava", "kunefe", "kahvaltı",
+                         "kahvalti", "mantici", "pideci", "pide", "cigkofte", "kofte", "espresso lab", "kahve dunyasi"]),
+        ("Ulaşım / Akaryakıt", ["shell", "opet", "bp", "petrol", "petrol ofisi", "totalenergies", "aytemiz", "akaryakit",
+                                "benzin", "motorin", "lpg", "otobus", "metro", "tramvay", "kayseray", "kentkart", "taksi",
+                                "uber", "bitaksi", "marti", "hop", "binbin", "bilet", "obilet", "ulasim", "otopark",
+                                "thy", "turk hava yollari", "pegasus", "ajet", "havayollari", "kamil koc", "metro turizm",
+                                "hgs", "ogs", "kopru", "otoyol"]),
+        ("Faturalar & Abonelik", ["fatura", "faturasi", "elektrik", "enerjisa", "kayseri su", "kaski", "su faturasi",
+                                  "dogalgaz", "kayserigaz", "igdas", "internet", "turkcell", "vodafone", "turk telekom",
+                                  "telekom", "superonline", "turknet", "netflix", "spotify", "youtube", "youtube premium",
+                                  "apple.com", "icloud", "google one", "disney", "amazon prime", "prime video", "exxen",
+                                  "blutv", "tabii", "chatgpt", "openai", "claude", "anthropic", "aidat", "kira", "sigorta"]),
+        ("Alışveriş & Giyim", ["teknosa", "mediamarkt", "media markt", "vatan", "vatan bilgisayar", "zara", "lcw",
+                               "lc waikiki", "defacto", "boyner", "giyim", "magaza", "magazasi", "trendyol", "hepsiburada",
+                               "amazon", "n11", "ciceksepeti", "koton", "mavi", "ikea", "english home", "flo",
+                               "decathlon", "watsons", "gratis", "rossmann", "pazarama", "temu", "aliexpress", "kitap",
+                               "d&r", "idefix", "bershka", "pull&bear", "h&m"]),
+        ("Eğlence", ["sinema", "cinemaximum", "paribu cineverse", "oyun", "steam", "steamgames", "steampowered", "playstation", "epic games",
+                     "konser", "eglence", "tiyatro", "biletix", "passo", "bowling", "lunapark"]),
+    ]
+    _CATEGORY_REGEX = [
+        (cat, _re_mod.compile(r"(?<![a-z0-9])(?:" + "|".join(_re_mod.escape(_fold_tr(k)) for k in sorted(keys, key=len, reverse=True)) + r")(?![a-z0-9])"))
+        for cat, keys in _CATEGORY_RULES
+    ]
+
+    def guess_category_from_text(text_val: str, is_income=False) -> str:
+        if is_income:
+            return "Maaş / Gelir"
+        t = _fold_tr(text_val)
+        for cat, rx in _CATEGORY_REGEX:
+            if rx.search(t):
+                return cat
+        return "Diğer"
+
+    def parse_turkish_amount(raw_num: str) -> float:
+        """'1.250,00' / '845,50' / '1250.00' / '*411,15' / '1.250' / '-2.000,00' → pozitif float"""
+        s = str(raw_num).strip()
+        for tok in ("₺", "TRY", "TL", "tl", "*", " ", " "):
+            s = s.replace(tok, "")
+        s = s.strip("+-")
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            if s.count(",") > 1:
+                s = s.replace(",", "")
+            else:
+                s = s.replace(",", ".")
+        elif "." in s:
+            parts = s.split(".")
+            # "1.250" veya "12.500.000" → binlik ayracı
+            if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3):
+                s = s.replace(".", "")
+        return abs(float(s))
+
+    # Tutar yakalayıcı: "1.250,00" "845,50" "1250.00" "-2.000,00" "*411,15" "2.000,00-"
+    # (Eski desen boşluklardan sonra gelen '-2.000,00' tutarını '-2' olarak yakalıyordu.)
+    _MONEY_RE = _re_mod.compile(
+        r"(?<![\w.,%])(?P<sign>[+\-])?\s?\*?\s?"
+        r"(?P<num>\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d{1,3}(?:,\d{3})+\.\d{2}|\d+,\d{1,2}|\d+\.\d{2})"
+        r"(?![\d]|[.,]\d|\s?%)(?P<trail>-(?=\s|$))?"
+    )
+
+    def _has_money(text: str) -> bool:
+        return bool(_re_mod.search(r"\d[.,]\d{2}(?![\d]|[.,]\d)", text or ""))
+
+    def _normalize_ocr_text(t: str) -> str:
+        """OCR'ın böldüğü tutarları onarır: '*411, 15' → '*411,15', '*189 , 90' → '*189,90', '* 44' → '*44'."""
+        if not t:
+            return ""
+        t = t.replace("\r", "")
+        t = _re_mod.sub(r"\*[ \t]+(?=\d)", "*", t)
+        t = _re_mod.sub(r"(?<=\d)[ \t]*([.,])[ \t]+(?=\d{2}(?![\d]))", r"\1", t)
+        t = _re_mod.sub(r"(?<=\d)[ \t]+([.,])(?=\d{2}(?![\d]))", r"\1", t)
+        # Yıldızlı fiş tutarında virgül hiç okunmamışsa: '*32    50' → '*32,50'
+        t = _re_mod.sub(r"\*(\d{1,6})[ \t]+(\d{2})(?![\d.,])", r"*\1,\2", t)
+        return t.strip()
+
+    # Son OCR/PDF okumasının hangi motorla yapıldığı (arayüzde gösterilir)
+    _ocr_meta = {"engine": "", "locked": False, "crypto_missing": False, "too_big": False}
+
+    # Windows yerleşik OCR (internetsiz). Büyük telefon fotoğraflarını küçültür, EXIF dönüşünü uygular,
+    # taranmış PDF sayfalarını Windows.Data.Pdf ile görüntüye çevirip okur ve kelimeleri
+    # konumlarına göre satırlara dizer ("TOPLAM" ile "*411,15" aynı satırda kalır).
+    _WIN_OCR_PS = r'''
+param([string]$InputPath, [string]$Password = "", [int]$MaxPages = 6)
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation.UniversalApiContract, ContentType=WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
+$methods = [System.WindowsRuntimeSystemExtensions].GetMethods()
+$asTaskOp = ($methods | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$asTaskAct = ($methods | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+function Await($op, $type) { $t = $asTaskOp.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; $t.Result }
+function AwaitAction($op) { $t = $asTaskAct.Invoke($null, @($op)); $t.Wait(-1) | Out-Null }
+
+$lang = New-Object Windows.Globalization.Language("tr")
+if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }
+else { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+if ($null -eq $engine) { exit 3 }
+$maxDim = [double][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+
+function Get-Bitmap($stream) {
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $big = [double][Math]::Max($dec.PixelWidth, $dec.PixelHeight)
+    $scale = 1.0
+    if ($big -gt $maxDim) { $scale = $maxDim / $big }
+    elseif ($big -lt 1400) { $scale = [Math]::Min(2.0, 1800.0 / $big) }
+    $tr = New-Object Windows.Graphics.Imaging.BitmapTransform
+    $tr.ScaledWidth = [uint32][Math]::Floor($dec.PixelWidth * $scale)
+    $tr.ScaledHeight = [uint32][Math]::Floor($dec.PixelHeight * $scale)
+    $tr.InterpolationMode = [Windows.Graphics.Imaging.BitmapInterpolationMode]::Fant
+    Await ($dec.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $tr, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+}
+
+function Write-Rows($res) {
+    # Fotoğraf eğikse eğimi kelime konumlarından ölç (geniş satırların medyan eğimi) ve düzelt
+    $slopes = @()
+    foreach ($ln in $res.Lines) {
+        $ws = @($ln.Words); if ($ws.Count -lt 2) { continue }
+        $f = $ws[0].BoundingRect; $l = $ws[$ws.Count - 1].BoundingRect
+        $dx = ($l.X + $l.Width / 2) - ($f.X + $f.Width / 2)
+        if ($dx -gt (3 * [Math]::Max(1.0, $f.Height))) { $slopes += ((($l.Y + $l.Height / 2) - ($f.Y + $f.Height / 2)) / $dx) }
+    }
+    $k = 0.0
+    if ($slopes.Count -gt 0) { $sorted = @($slopes | Sort-Object); $k = [double]$sorted[[int][Math]::Floor($sorted.Count / 2)] }
+    if ([Math]::Abs($k) -gt 0.35) { $k = 0.0 }
+    $segs = @()
+    foreach ($ln in $res.Lines) {
+        $ws = @($ln.Words); if ($ws.Count -eq 0) { continue }
+        $sy = 0.0; $sh = 0.0
+        foreach ($w in $ws) { $r = $w.BoundingRect; $cx = $r.X + $r.Width / 2; $cy = $r.Y + $r.Height / 2; $sy += ($cy - $cx * $k); $sh += $r.Height }
+        $segs += [pscustomobject]@{ Y = $sy / $ws.Count; H = [Math]::Max(1.0, $sh / $ws.Count); X = $ws[0].BoundingRect.X; T = $ln.Text }
+    }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($s in ($segs | Sort-Object Y)) {
+        $placed = $false
+        if ($rows.Count -gt 0) {
+            $last = $rows[$rows.Count - 1]
+            if ([Math]::Abs($s.Y - $last.Y) -le ([Math]::Max($s.H, $last.H) * 0.7)) { $last.Items += $s; $placed = $true }
+        }
+        if (-not $placed) { [void]$rows.Add([pscustomobject]@{ Y = $s.Y; H = $s.H; Items = @($s) }) }
+    }
+    foreach ($row in $rows) { (@($row.Items | Sort-Object X) | ForEach-Object { $_.T }) -join "    " }
+}
+
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($InputPath)) ([Windows.Storage.StorageFile])
+if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
+    if ($Password) { $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file, $Password)) ([Windows.Data.Pdf.PdfDocument]) }
+    else { $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument]) }
+    $n = [Math]::Min([int]$doc.PageCount, $MaxPages)
+    for ($i = 0; $i -lt $n; $i++) {
+        $pg = $doc.GetPage([uint32]$i)
+        $ms = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+        $opt.DestinationWidth = [uint32]2200
+        AwaitAction ($pg.RenderToStreamAsync($ms, $opt))
+        $bmp = Get-Bitmap $ms
+        Write-Rows (Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]))
+        $pg.Dispose()
+    }
+} else {
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $bmp = Get-Bitmap $stream
+    Write-Rows (Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]))
+}
+'''
+    _win_ocr_script = {"path": None}
+
+    def _windows_ocr(file_path: str, password: str = "", timeout: int = 60) -> str:
+        """Windows 10/11 yerleşik Türkçe OCR — tamamen çevrimdışı. Windows dışında boş döner."""
+        if os.name != "nt" or not file_path or not os.path.exists(file_path):
+            return ""
+        try:
+            import subprocess
+            import tempfile
+            sp = _win_ocr_script["path"]
+            if not sp or not os.path.exists(sp):
+                sp = os.path.join(tempfile.gettempdir(), "finanskoc_win_ocr_v2.ps1")
+                with open(sp, "w", encoding="utf-8-sig") as tf:
+                    tf.write(_WIN_OCR_PS)
+                _win_ocr_script["path"] = sp
+            args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", sp, os.path.abspath(file_path)]
+            if password:
+                args += ["-Password", password]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                                 timeout=timeout, creationflags=flags)
+            if res.returncode == 0:
+                return (res.stdout or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _shrink_image_for_upload(img_path: str, max_bytes: int = 950 * 1024) -> str:
+        """Fotoğrafı EXIF yönüne göre çevirir, küçültür ve ≤ ~1 MB JPEG yapar. Pillow yoksa orijinali döndürür."""
+        try:
+            if os.path.getsize(img_path) <= max_bytes and img_path.lower().endswith((".jpg", ".jpeg")):
+                return img_path
+            from PIL import Image, ImageOps
+            import tempfile
+            with Image.open(img_path) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                out = os.path.join(tempfile.gettempdir(), "finanskoc_ocr_upload.jpg")
+                for side, q in ((2200, 85), (1800, 80), (1500, 75), (1200, 70), (1000, 65)):
+                    tmp = im.copy()
+                    tmp.thumbnail((side, side))
+                    tmp.save(out, "JPEG", quality=q, optimize=True)
+                    if os.path.getsize(out) <= max_bytes:
+                        return out
+                return out
+        except Exception:
+            return img_path
+
+    def _rows_from_ocr_overlay(overlay: dict) -> str:
+        """
+        OCR.space kelime koordinatlarından satırları yeniden kurar. Eğik fotoğrafta
+        "TOPLAM" ile "*411,15" ayrı satırlara (hatta ters sıraya) düşmesin diye eğim ölçülüp düzeltilir.
+        """
+        try:
+            lines = overlay.get("Lines") or []
+            segs, slopes = [], []
+            for ln in lines:
+                ws = [w for w in (ln.get("Words") or []) if (w.get("WordText") or "").strip()]
+                if not ws:
+                    continue
+                ws.sort(key=lambda w: float(w.get("Left", 0)))
+                f, l = ws[0], ws[-1]
+                fh = max(1.0, float(f.get("Height", 1)))
+                dx = (float(l["Left"]) + float(l["Width"]) / 2) - (float(f["Left"]) + float(f["Width"]) / 2)
+                if len(ws) >= 2 and dx > 3 * fh:
+                    slopes.append(((float(l["Top"]) + float(l["Height"]) / 2) - (float(f["Top"]) + float(f["Height"]) / 2)) / dx)
+                segs.append(ws)
+            if not segs:
+                return ""
+            k = 0.0
+            if slopes:
+                slopes.sort()
+                k = slopes[len(slopes) // 2]
+                if abs(k) > 0.35:
+                    k = 0.0
+            items = []
+            for ws in segs:
+                ys = [(float(w["Top"]) + float(w["Height"]) / 2) - (float(w["Left"]) + float(w["Width"]) / 2) * k for w in ws]
+                hs = [float(w.get("Height", 1)) for w in ws]
+                items.append({"y": sum(ys) / len(ys), "h": max(1.0, sum(hs) / len(hs)), "x": float(ws[0]["Left"]),
+                              "t": " ".join(w["WordText"] for w in ws)})
+            items.sort(key=lambda it: it["y"])
+            rows = []
+            for it in items:
+                if rows and abs(it["y"] - rows[-1]["y"]) <= 0.7 * max(it["h"], rows[-1]["h"]):
+                    rows[-1]["items"].append(it)
+                else:
+                    rows.append({"y": it["y"], "h": it["h"], "items": [it]})
+            return "\n".join("    ".join(i["t"] for i in sorted(r["items"], key=lambda i: i["x"])) for r in rows)
+        except Exception:
+            return ""
+
+    def _ocr_space_request(file_path: str, is_pdf: bool = False, timeout: int = 40) -> str:
+        """Çevrimiçi yedek OCR (OCR.space ücretsiz demo anahtarı, dosya ≤ 1 MB). İnternet yoksa boş döner."""
+        try:
+            import urllib.request
+            import urllib.parse
+            import base64
+            import json
+            if not is_pdf:
+                file_path = _shrink_image_for_upload(file_path)
+            with open(file_path, "rb") as f:
+                raw_bytes = f.read()
+            if not raw_bytes or len(raw_bytes) > 1024 * 1024:
+                _ocr_meta["too_big"] = True
+                return ""
+            if is_pdf:
+                mime = "application/pdf"
+            else:
+                ext = os.path.splitext(file_path)[1].lower().lstrip(".") or "jpg"
+                mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+            fields = {
+                "apikey": "helloworld",
+                "base64Image": f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}",
+                "language": "tur",
+                "isOverlayRequired": "true",
+                "isTable": "true",
+                "scale": "true",
+                "OCREngine": "2",
+            }
+            if is_pdf:
+                fields["filetype"] = "PDF"
+            req = urllib.request.Request(
+                "https://api.ocr.space/parse/image",
+                data=urllib.parse.urlencode(fields).encode("utf-8"),
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            if res.get("IsErroredOnProcessing"):
+                return ""
+            pages = []
+            for pr in (res.get("ParsedResults") or []):
+                rows = _rows_from_ocr_overlay(pr.get("TextOverlay") or {})
+                pages.append(rows or (pr.get("ParsedText") or "").strip())
+            return "\n".join(p for p in pages if p).strip()
+        except Exception:
+            return ""
+
+    def run_real_image_ocr(img_path: str) -> str:
+        """
+        Gerçek fiş/fatura fotoğrafından Türkçe metin okur. Kesinlikle sahte metin üretmez.
+        1) Windows yerleşik OCR (çevrimdışı, fotoğraf boyutu sınırı yok)
+        2) Sonuçta tutar bulunamazsa → OCR.space (çevrimiçi yedek, ≤1 MB)
+        """
+        _ocr_meta["engine"] = ""
+        if not img_path or not os.path.exists(img_path):
+            return ""
+        offline = _normalize_ocr_text(_windows_ocr(img_path))
+        if offline and _has_money(offline):
+            _ocr_meta["engine"] = "Çevrimdışı OCR"
+            return offline
+        online = _normalize_ocr_text(_ocr_space_request(img_path))
+        if online and (_has_money(online) or not offline):
+            _ocr_meta["engine"] = "Çevrimiçi OCR"
+            return online
+        if offline:
+            _ocr_meta["engine"] = "Çevrimdışı OCR"
+        return offline or ""
+
+    def extract_text_from_pdf_file(pdf_path: str, password: str = "", layout: bool = False) -> str:
+        """
+        Gerçek PDF'den (banka ekstresi, hesap dökümü, e-fatura/e-arşiv) metin çıkarır.
+        1) pypdf metin katmanı (şifreli PDF'lerde verilen parola ile açar)
+        2) Taranmış (görsel) PDF ise Windows çevrimdışı OCR, o da olmazsa OCR.space
+        Kesinlikle rastgele veri üretmez.
+        """
+        _ocr_meta.update({"engine": "", "locked": False, "crypto_missing": False})
+        full_text = ""
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(pdf_path)
+            if reader.is_encrypted:
+                opened = False
+                for pw in ([password] if password else []) + [""]:
+                    try:
+                        if reader.decrypt(pw):
+                            opened = True
+                            break
+                    except Exception as dex:
+                        if "cryptography" in str(dex).lower() or "pycryptodome" in str(dex).lower():
+                            _ocr_meta["crypto_missing"] = True
+                if not opened:
+                    _ocr_meta["locked"] = True
+                    # Windows PDF motoru şifreli dosyayı parola ile açabiliyor → OCR'a düş
+                    if password:
+                        ocr_txt = _windows_ocr(pdf_path, password=password, timeout=120)
+                        if ocr_txt:
+                            _ocr_meta.update({"engine": "Çevrimdışı OCR (şifreli PDF)", "locked": False})
+                            return ocr_txt
+                    return ""
+            pages = []
+            for pg in reader.pages:
+                t = ""
+                if layout:
+                    try:
+                        t = pg.extract_text(extraction_mode="layout") or ""
+                    except Exception:
+                        t = ""
+                if not t.strip():
+                    try:
+                        t = pg.extract_text() or ""
+                    except Exception:
+                        t = ""
+                if t.strip():
+                    pages.append(t)
+            full_text = "\n".join(pages).strip()
+        except Exception:
+            full_text = ""
+
+        if len(full_text) >= 15 and _re_mod.search(r"\d", full_text):
+            _ocr_meta["engine"] = "PDF metni"
+            return full_text
+
+        # Taranmış (resim tabanlı) PDF
+        ocr_txt = _normalize_ocr_text(_windows_ocr(pdf_path, password=password, timeout=120))
+        if ocr_txt:
+            _ocr_meta["engine"] = "Çevrimdışı OCR (taranmış PDF)"
+            return ocr_txt
+        ocr_txt = _normalize_ocr_text(_ocr_space_request(pdf_path, is_pdf=True, timeout=40))
+        if ocr_txt:
+            _ocr_meta["engine"] = "Çevrimiçi OCR (taranmış PDF)"
+            return ocr_txt
+        return full_text
+
+    _LEGAL_SUFFIXES = {"as", "a.s", "a.s.", "ltd", "ltd.", "sti", "sti.", "ltdsti", "tic", "tic.", "ticaret", "san", "san.",
+                       "sanayi", "ve", "paz", "paz.", "pazarlama", "ith", "ihr", "ithalat", "ihracat", "a", "s", "ltd.sti."}
+
+    def _clean_store_name(line: str) -> str:
+        words = _re_mod.sub(r"\s+", " ", line).strip(" -*•:.,").split(" ")
+        while len(words) > 1 and _fold_tr(words[-1]).strip(".,") in {w.strip(".") for w in _LEGAL_SUFFIXES}:
+            words.pop()
+        name = " ".join(words).strip(" -*•:.,")
+        if not name.isupper():
+            return name
+        # Türkçe uyumlu "Başlık Düzeni": str.title() 'MİGROS'u 'Mi̇gros' yapıyordu
+        low_map = {"I": "i", "İ": "i"}
+        out = []
+        for w in name.split(" "):
+            if not w:
+                continue
+            rest = "".join(low_map.get(c, c.lower()) for c in w[1:])
+            out.append(w[0] + rest)
+        return " ".join(out)
+
+    def parse_receipt_ocr_text(raw_text: str):
+        """
+        Gerçek fiş/fatura metninden Harcama Yeri, Tarih, Tutar ve Kategoriyi ayıklar.
+        Öncelik: GENEL TOPLAM > TOPLAM > ÖDENECEK > TUTAR > KART/NAKİT satırı.
+        KDV, ARA TOPLAM, PARA ÜSTÜ, İNDİRİM satırları toplam sayılmaz. Asla tutar uydurmaz.
+        """
+        re = _re_mod
+        lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        folded = [_fold_tr(ln) for ln in lines]
+
+        # 1. Harcama Yeri: ilk anlamlı başlık satırı
+        store_name = ""
+        header_skip = re.compile(r"^(hos ?geldiniz|tarih|saat|fis|fatura|e-arsiv|e-fatura|v\.?d|vergi|vkn|tckn|tel|mersis|www|adres|no\b|kasiyer|z no|ekii|ekü)")
+        for ln, fl in list(zip(lines, folded))[:6]:
+            if header_skip.search(fl):
+                continue
+            cand = _clean_store_name(re.sub(r"(FİŞ|FIS|FATURA)\s*NO.*|TAR[İI]H.*|SAAT.*", "", ln, flags=re.IGNORECASE))
+            if len(cand) >= 3 and re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]{2,}", cand) and not _has_money(cand):
+                store_name = cand
+                break
+
+        # 2. Tarih: 28.11.2026 / 2026-11-28 / 28/11/26
+        detected_date = get_active_date()
+        today = datetime.date.today()
+        cand_dates = []
+        for m in re.finditer(r"(?<!\d)(\d{1,2})[./\-](\d{1,2})[./\-](20\d{2}|\d{2})(?!\d)", raw_text):
+            yr = int(m.group(3)); yr = yr + 2000 if yr < 100 else yr
+            cand_dates.append((yr, int(m.group(2)), int(m.group(1))))
+        for m in re.finditer(r"(?<!\d)(20\d{2})[./\-](\d{1,2})[./\-](\d{1,2})(?!\d)", raw_text):
+            cand_dates.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        for y, mo, d in cand_dates:
+            try:
+                dt = datetime.date(y, mo, d)
+            except ValueError:
+                continue
+            if datetime.date(2015, 1, 1) <= dt <= today + datetime.timedelta(days=1):
+                detected_date = dt
+                break
+
+        # 3. Toplam Tutar
+        def amounts_in(s):
+            out = []
+            for m in _MONEY_RE.finditer(s):
+                try:
+                    v = parse_turkish_amount(m.group("num"))
+                    if v > 0:
+                        out.append(v)
+                except Exception:
+                    pass
+            return out
+
+        exclude_rx = re.compile(r"kdv|ara\s*toplam|para\s*ustu|indirim|iskonto|matrah|vergi|puan|bonus|taksit\s*tutar|kalan")
+        priority_rx = [
+            re.compile(r"genel\s*toplam|odenecek\s*tutar|toplam\s*tutar"),
+            re.compile(r"(?<![a-z])(toplam|top)(?![a-z])|\btotal\b"),
+            re.compile(r"odenecek|odenen|tahsil"),
+            re.compile(r"(?<![a-z])tutar(?![a-z])"),
+            re.compile(r"kredi\s*kart|banka\s*kart|kart(?![a-z])|nakit|pos"),
+        ]
+        detected_amount = 0.0
+        for rx in priority_rx:
+            for i in range(len(lines) - 1, -1, -1):
+                fl = folded[i]
+                if not rx.search(fl) or exclude_rx.search(fl):
+                    continue
+                vals = amounts_in(lines[i])
+                # OCR anahtar kelime ile tutarı ayrı satıra bölmüşse bir alt satıra bak
+                if not vals and i + 1 < len(lines) and not re.search(r"[a-z]{3,}", folded[i + 1]):
+                    vals = amounts_in(lines[i + 1])
+                if vals:
+                    detected_amount = vals[-1]
+                    break
+            if detected_amount > 0:
+                break
+
+        if detected_amount <= 0:
+            pool = []
+            for ln, fl in zip(lines, folded):
+                if not exclude_rx.search(fl):
+                    pool.extend(amounts_in(ln))
+            if pool:
+                detected_amount = max(pool)
+
+        category = guess_category_from_text(store_name, is_income=False)
+        if category == "Diğer":
+            category = guess_category_from_text(raw_text, is_income=False)
+        return {
+            "title": store_name,
+            "amount": round(detected_amount, 2),
+            "date": detected_date,
+            "category": category
         }
 
     # ==========================================
     # MODAL DİYALOGLARI
     # ==========================================
     
-    # 1. YENİ HARCAMA / GELİR EKLE DIALOGU (TAKVİM SEÇİCİ DESTEKLİ)
+    # 1. YENİ HARCAMA / GELİR EKLE DIALOGU (TAKVİM SEÇİCİ & GERÇEK KAMERA FİŞ OCR DESTEKLİ)
     selected_trans_date = {"date": get_active_date()}
     input_title = ft.TextField(label="Açıklama / Başlık", prefix_icon=Icons.EDIT, border_radius=10)
     input_amount = ft.TextField(label="Tutar (₺)", prefix_icon=Icons.ATTACH_MONEY, keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
@@ -625,40 +1529,429 @@ def main(page: ft.Page):
         on_click=lambda e: (setattr(is_shared_check, "value", not is_shared_check.value), on_shared_toggle())
     )
 
-    # FİŞ TARAMA (OCR Benzetimi)
+    # 4. GERÇEK KAMERA İLE FİŞ / FATURA TARAMA (OCR / VISION) MODÜLÜ (SIFIR RASTGELE VERİ)
+    camera_permission_granted = {"granted": False}
+    camera_watcher_state = {"watching": False}
     ocr_progress = ft.ProgressBar(visible=False, color=ACCENT)
     ocr_status_text = ft.Text("", size=12, color=TEXT_MUTED, italic=True)
+    ocr_raw_input = ft.TextField(
+        label="Okunan Fiş / Fatura OCR Metni",
+        multiline=True,
+        min_lines=4,
+        max_lines=6,
+        text_size=11.5,
+        border_radius=10,
+        visible=False
+    )
 
-    def simulate_ocr_scan(e=None):
-        ocr_progress.visible = True
-        ocr_status_text.value = "AI OCR Modeli fiş görselini analiz ediyor..."
-        page.update()
-        
-        mock_receipts = [
-            {"title": "Migros Sanal Market", "amount": 648.50, "cat": "Market"},
-            {"title": "Shell Akaryakıt", "amount": 1250.00, "cat": "Ulaşım / Akaryakıt"},
-            {"title": "Starbucks Coffee", "amount": 195.00, "cat": "Yeme & İçme"},
-            {"title": "Teknosa Mağazacılık", "amount": 3499.00, "cat": "Alışveriş & Giyim"},
-            {"title": "Getir Yemek Siparişi", "amount": 385.00, "cat": "Yeme & İçme"},
-        ]
-        choice = random.choice(mock_receipts)
-        
-        input_title.value = choice["title"]
-        input_amount.value = str(choice["amount"])
-        input_category.value = choice["cat"]
-        input_type.value = "Gider"
-        
+    def apply_parsed_receipt_to_form(parsed, source_label="Kamera OCR"):
         ocr_progress.visible = False
-        ocr_status_text.value = f"✅ Fiş başarıyla okundu: {choice['title']} ({format_tl(choice['amount'])})"
-        page.update()
-        notify(f"Fiş Tarandı: {choice['title']} tutarı çekildi! 🧾", ACCENT)
+        if not parsed or (not parsed.get("title") and parsed.get("amount", 0) <= 0):
+            ocr_status_text.value = "⚠️ Görselde okunabilir bir fiş tutarı veya işyeri adı tespit edilemedi."
+            ocr_status_text.color = WARNING
+            page.update()
+            notify("⚠️ Fiş üzerinde tutar okunamadı. Lütfen daha net bir fotoğraf çekin veya seçin.", WARNING)
+            return
 
-    ocr_picker_btn = Button(
-        "📷 Fiş Görseli Tara (Akıllı OCR)",
-        icon=Icons.DOCUMENT_SCANNER,
-        bgcolor="#334155",
-        color="white",
-        on_click=simulate_ocr_scan
+        if parsed.get("title"):
+            input_title.value = parsed["title"]
+        if parsed.get("amount", 0) > 0:
+            input_amount.value = f"{parsed['amount']:.2f}"
+        input_category.value = parsed["category"]
+        input_type.value = "Gider"
+        selected_trans_date["date"] = parsed["date"]
+        trans_date_label.value = f"📅 İşlem Tarihi: {format_turkish_date(parsed['date'], False)}"
+        ocr_status_text.color = ACCENT
+        ocr_status_text.value = (
+            f"✅ [{source_label}] İşyeri: {parsed['title'] or 'Belirtilmedi'} • "
+            f"Tarih: {format_turkish_date(parsed['date'], False)} • "
+            f"Tutar: {format_tl(parsed['amount']) if parsed.get('amount', 0) > 0 else 'Okunamadı'}"
+        )
+        page.update()
+        notify(f"📷 Fiş Okundu: {parsed['title'] or 'Fiş'} ({format_tl(parsed['amount'])}) forma dolduruldu! 🧾", ACCENT)
+
+    def request_camera_permission():
+        camera_permission_granted["granted"] = True
+        return True
+
+    def analyze_custom_ocr_text(e=None):
+        raw_val = (ocr_raw_input.value or "").strip()
+        if not raw_val:
+            notify("Lütfen okunacak fiş metnini girin veya kamera/dosya ile fiş yükleyin!", WARNING)
+            return
+        parsed = parse_receipt_ocr_text(raw_val)
+        apply_parsed_receipt_to_form(parsed, source_label="Fiş Metin Analizi")
+
+    def process_receipt_file_path(f_path: str):
+        """Seçilen veya kamerayla çekilen gerçek dosyayı (Görsel / PDF / Metin) okur. Asla rastgele veri üretmez."""
+        if not f_path or not os.path.exists(f_path):
+            ocr_progress.visible = False
+            page.update()
+            return
+
+        f_name = os.path.basename(f_path)
+        ext = os.path.splitext(f_name)[1].lower()
+        ocr_progress.visible = True
+        ocr_status_text.color = TEXT_MUTED
+        ocr_status_text.value = f"🔍 '{f_name}' dosyası gerçek OCR ile okunuyor, lütfen bekleyin..."
+        page.update()
+
+        def _worker():
+            extracted_text = ""
+            if ext == ".pdf":
+                extracted_text = extract_text_from_pdf_file(f_path)
+            elif ext in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff"):
+                extracted_text = run_real_image_ocr(f_path)
+            else:
+                try:
+                    with open(f_path, "r", encoding="utf-8") as rf:
+                        extracted_text = rf.read()
+                except UnicodeDecodeError:
+                    try:
+                        with open(f_path, "r", encoding="cp1254", errors="ignore") as rf:
+                            extracted_text = rf.read()
+                    except Exception:
+                        extracted_text = ""
+                except Exception:
+                    extracted_text = ""
+
+            extracted_text = (extracted_text or "").strip()
+            if not extracted_text:
+                ocr_progress.visible = False
+                ocr_status_text.color = DANGER
+                if ext == ".pdf" and _ocr_meta.get("locked"):
+                    ocr_status_text.value = f"🔒 '{f_name}' şifreli bir PDF. Şifresiz e-fatura seçin veya fişin fotoğrafını yükleyin."
+                elif os.name != "nt":
+                    if _ocr_meta.get("too_big"):
+                        ocr_status_text.value = f"❌ '{f_name}' çok büyük (1 MB üstü) ve küçültülemedi. Daha düşük çözünürlükte çekip tekrar deneyin."
+                    else:
+                        ocr_status_text.value = f"❌ '{f_name}' okunamadı. Telefonda fiş okuma internet ister: bağlantını kontrol edip tekrar dene (OCR servisi yoğunsa 1 dk sonra)."
+                else:
+                    ocr_status_text.value = f"❌ '{f_name}' dosyasından metin okunamadı. Lütfen net bir fiş fotoğrafı veya PDF seçin."
+                page.update()
+                notify(f"'{f_name}' içerisinden fiş metni okunamadı!", DANGER)
+                return
+
+            ocr_raw_input.value = extracted_text
+            ocr_raw_input.visible = True
+            parsed = parse_receipt_ocr_text(extracted_text)
+            engine = _ocr_meta.get("engine") or "Metin"
+            apply_parsed_receipt_to_form(parsed, source_label=f"{engine} • {f_name}")
+
+        _run_bg(_worker)
+
+    def get_bridge_base_url() -> str:
+        if os.environ.get("FLET_PLATFORM") in ("android", "ios"):
+            return "http://127.0.0.1:8551"
+        try:
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return f"http://{ip}:8551"
+        except Exception:
+            return "http://127.0.0.1:8551"
+
+    # --- FLET 1.0+ UYUMLU DOSYA SEÇİCİ & URL AÇICI ---
+    # Flet 1.0'da page.launch_url kaldırıldı; eski kodda web/telefon modunda butonlar hiçbir şey yapmıyordu.
+    # Flet 1.0+ ise yerel FilePicker servisi (with_data=True) kullanılır: Masaüstü, tarayıcı (Cloudflare tüneli dahil)
+    # ve telefonda dosya baytlarını doğrudan Python'a getirir, ayrı 8551 köprüsüne gerek kalmaz.
+    _native_fp = {"fp": None}
+    try:
+        import inspect as _inspect_mod
+        if hasattr(ft, "FilePicker") and _inspect_mod.iscoroutinefunction(getattr(ft.FilePicker, "pick_files", None)):
+            _native_fp["fp"] = ft.FilePicker()
+    except Exception:
+        _native_fp["fp"] = None
+
+    # Flet 0.x (APK, flet==0.28.3): FilePicker overlay kontrolüdür ve sonucu on_result ile gelir.
+    # Android dosyayı uygulamanın önbelleğine kopyalar ve gerçek bir yol (path) verir.
+    _legacy_fp = {"fp": None, "kind": "receipt"}
+
+    def _on_legacy_pick_result(e):
+        files = getattr(e, "files", None) or []
+        kind = _legacy_fp["kind"]
+        if not files:
+            if kind == "statement":
+                stmt_progress.visible = False
+            else:
+                ocr_progress.visible = False
+                ocr_status_text.value = "ℹ️ Dosya seçimi iptal edildi."
+            page.update()
+            return
+        f_path = getattr(files[0], "path", None)
+        if not f_path or not os.path.exists(f_path):
+            notify("Seçilen dosyaya erişilemedi. Dosyayı telefon hafızasına indirip tekrar seçin.", DANGER)
+            return
+        if kind == "statement":
+            process_statement_file_path(f_path)
+        else:
+            process_receipt_file_path(f_path)
+
+    if _native_fp["fp"] is None and _is_mobile_platform() and hasattr(ft, "FilePicker"):
+        try:
+            _legacy_fp["fp"] = ft.FilePicker(on_result=_on_legacy_pick_result)
+            page.overlay.append(_legacy_fp["fp"])
+        except Exception:
+            _legacy_fp["fp"] = None
+
+    def open_external_url(url: str) -> bool:
+        try:
+            if hasattr(page, "launch_url"):
+                page.launch_url(url)  # Flet 0.x
+                return True
+            if hasattr(ft, "UrlLauncher") and hasattr(page, "run_task"):
+                async def _go():
+                    await ft.UrlLauncher().launch_url(url)
+                page.run_task(_go)  # Flet 1.0+
+                return True
+        except Exception:
+            pass
+        return False
+
+    def pick_file_native(kind: str) -> bool:
+        """Flet 1.0+ FilePicker ile dosya seçtirir; uygun değilse False döner (eski yöntemlere düşülür)."""
+        fp = _native_fp["fp"]
+        if fp is None and _legacy_fp["fp"] is not None:
+            try:
+                _legacy_fp["kind"] = kind
+                if kind == "statement":
+                    exts, title = ["pdf", "csv", "txt"], "Hesap Dökümü / Ekstre Seçin"
+                else:
+                    exts, title = ["jpg", "jpeg", "png", "webp", "pdf"], "Fiş Fotoğrafı veya PDF Fatura Seçin"
+                _legacy_fp["fp"].pick_files(
+                    dialog_title=title,
+                    file_type=ft.FilePickerFileType.CUSTOM,
+                    allowed_extensions=exts,
+                    allow_multiple=False,
+                )
+                return True
+            except Exception as ex:
+                notify(f"Dosya seçici açılamadı: {ex}", DANGER)
+                return False
+        if fp is None or not hasattr(page, "run_task"):
+            return False
+
+        async def _pick():
+            import tempfile
+            try:
+                if kind == "statement":
+                    exts = ["pdf", "csv", "txt"]
+                    title = "Hesap Dökümü / Ekstre Seçin"
+                else:
+                    exts = ["jpg", "jpeg", "png", "webp", "bmp", "heic", "pdf", "txt"]
+                    title = "Fiş Fotoğrafı veya PDF Fatura Seçin"
+                ftype = getattr(getattr(ft, "FilePickerFileType", None), "CUSTOM", None)
+                kwargs = {"dialog_title": title, "allow_multiple": False, "with_data": True}
+                if ftype is not None:
+                    kwargs.update({"file_type": ftype, "allowed_extensions": exts})
+                files = await fp.pick_files(**kwargs)
+                if not files:
+                    if kind == "statement":
+                        stmt_progress.visible = False
+                    else:
+                        ocr_progress.visible = False
+                        ocr_status_text.value = "ℹ️ Dosya seçimi iptal edildi."
+                    page.update()
+                    return
+                f = files[0]
+                f_path = getattr(f, "path", None)
+                if not (f_path and os.path.exists(f_path)):
+                    data = getattr(f, "bytes", None)
+                    if not data:
+                        notify("Seçilen dosyanın içeriği alınamadı!", DANGER)
+                        return
+                    safe_name = os.path.basename(getattr(f, "name", "") or ("ekstre.pdf" if kind == "statement" else "fis.jpg"))
+                    f_path = os.path.join(tempfile.gettempdir(), f"finanskoc_{safe_name}")
+                    with open(f_path, "wb") as wf:
+                        wf.write(bytes(data))
+                if kind == "statement":
+                    process_statement_file_path(f_path)
+                else:
+                    process_receipt_file_path(f_path)
+            except Exception as ex:
+                notify(f"Dosya seçici açılamadı: {ex}", DANGER)
+
+        page.run_task(_pick)
+        return True
+
+    def open_real_camera_and_scan(e=None):
+        """
+        Kamera butonuna basıldığında:
+        - Windows PC'de gerçek Windows Kamera uygulamasını ('microsoft.windows.camera:') açar ve
+          çekilen fotoğrafı Film Rulosu (Camera Roll) klasöründen otomatik yakalayıp gerçek OCR ile okur.
+        - Mobil / Android / Web'de doğrudan telefonun kamerasını açan yerel yakalama ekranını başlatır.
+        Kesinlikle rastgele veri eklemez.
+        """
+        request_camera_permission()
+        is_mobile_or_web = (
+            _is_mobile_platform()
+            or bool(getattr(page, "web", False))
+        )
+
+        if is_mobile_or_web:
+            ocr_progress.visible = True
+            ocr_status_text.color = ACCENT
+            ocr_status_text.value = "📸 Telefonda açılan menüden 'Kamera'yı seçip fişi çekin veya galeriden seçin; otomatik okunacaktır."
+            page.update()
+            if _is_mobile_platform():
+                # APK: telefonun kamerası doğrudan açılır (capture="environment"); çekilen foto uygulamaya aktarılır
+                ocr_status_text.value = "📸 Kamera açılıyor... Fişi çekin, ardından FinansKoç'a geri dönün; tutar otomatik dolacak."
+                page.update()
+                if open_external_url(f"{get_bridge_base_url()}/camera"):
+                    return
+            if pick_file_native("receipt"):
+                return
+            if not open_external_url(f"{get_bridge_base_url()}/camera"):
+                ocr_progress.visible = False
+                ocr_status_text.value = "❌ Kamera / dosya seçici bu cihazda açılamadı."
+                page.update()
+            return
+
+        # Masaüstü (Windows PC): Gerçek Windows Kamerasını aç ve çekilen fotoğrafı izle
+        try:
+            if os.name == "nt":
+                os.startfile("microsoft.windows.camera:")
+            else:
+                import webbrowser
+                webbrowser.open("http://127.0.0.1:8551/camera")
+        except Exception:
+            pass
+
+        ocr_progress.visible = True
+        ocr_status_text.color = ACCENT
+        ocr_status_text.value = (
+            "📸 Kamera açıldı! Fişin fotoğrafını çekin; çektiğiniz an otomatik algılanıp okunacaktır "
+            "(veya 'Dosya / Fotoğraf Seç' butonuyla dosyayı seçebilirsiniz)..."
+        )
+        page.update()
+        notify("📸 Kamera açıldı! Fişin fotoğrafını çektiğinizde otomatik okunacaktır.", ACCENT)
+
+        if camera_watcher_state["watching"]:
+            return
+
+        def _watch_camera_roll():
+            import time
+            camera_watcher_state["watching"] = True
+            start_ts = time.time()
+            home = os.path.expanduser("~")
+            candidate_dirs = [
+                os.path.join(home, "Pictures", "Camera Roll"),
+                os.path.join(home, "OneDrive", "Pictures", "Camera Roll"),
+                os.path.join(home, "Resimler", "Film Rulosu"),
+                os.path.join(home, "OneDrive", "Resimler", "Film Rulosu"),
+                os.path.join(home, "Pictures"),
+                os.path.join(home, "OneDrive", "Pictures"),
+            ]
+            existing_Dirs = [d for d in candidate_dirs if os.path.isdir(d)]
+            while time.time() - start_ts < 90:
+                for d in existing_Dirs:
+                    try:
+                        for fn in os.listdir(d):
+                            if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                                full_p = os.path.join(d, fn)
+                                mtime = os.path.getmtime(full_p)
+                                if mtime >= start_ts - 1.0 and os.path.getsize(full_p) > 1024:
+                                    time.sleep(0.6)
+                                    camera_watcher_state["watching"] = False
+                                    process_receipt_file_path(full_p)
+                                    return
+                    except Exception:
+                        pass
+                time.sleep(1.0)
+            camera_watcher_state["watching"] = False
+            ocr_progress.visible = False
+            page.update()
+
+        _run_bg(_watch_camera_roll)
+
+    def trigger_receipt_file_picker(e=None):
+        """Galeriden / Bilgisayardan gerçek fiş fotoğrafı (.jpg/.png) veya e-fatura (.pdf) seçtirir."""
+        request_camera_permission()
+        is_mobile_or_web = (
+            _is_mobile_platform()
+            or bool(getattr(page, "web", False))
+        )
+        if is_mobile_or_web:
+            if pick_file_native("receipt"):
+                return
+            if open_external_url(f"{get_bridge_base_url()}/camera"):
+                return
+            notify("Dosya seçici bu cihazda açılamadı.", DANGER)
+            return
+
+        def _open_tk_receipt_dialog():
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                f_path = filedialog.askopenfilename(
+                    parent=root,
+                    title="Fiş Fotoğrafı veya PDF Fatura Seçin",
+                    filetypes=[
+                        ("Fiş Görseli & PDF", "*.jpg *.jpeg *.png *.bmp *.webp *.pdf *.txt"),
+                        ("Tüm Dosyalar", "*.*")
+                    ]
+                )
+                root.destroy()
+                if f_path and os.path.exists(f_path):
+                    process_receipt_file_path(f_path)
+                else:
+                    ocr_progress.visible = False
+                    ocr_status_text.value = "ℹ️ Dosya seçimi iptal edildi."
+                    page.update()
+            except Exception as ex:
+                notify(f"Dosya seçici açılamadı: {ex}", DANGER)
+
+        _run_bg(_open_tk_receipt_dialog)
+
+    ocr_picker_btn = ft.Container(
+        content=ft.Column([
+            ft.Row([
+                ft.Icon(Icons.CAMERA_ALT, color=ACCENT, size=18),
+                ft.Text("Kamera ile Fiş / Fatura Tarama (Gerçek OCR)", size=12.5, weight=ft.FontWeight.BOLD, color="white", expand=True),
+                ft.Container(
+                    content=ft.Text("Gerçek OCR", size=9.5, color="white", weight=ft.FontWeight.BOLD),
+                    bgcolor="#065F46",
+                    padding=pad.symmetric(horizontal=6, vertical=2),
+                    border_radius=6
+                )
+            ], spacing=6),
+            ft.Row([
+                Button(
+                    "📸 Kamerayı Aç & Çek",
+                    bgcolor=PRIMARY,
+                    color="white",
+                    expand=True,
+                    on_click=open_real_camera_and_scan
+                ),
+                Button(
+                    "🖼️ Fotoğraf / PDF Seç",
+                    bgcolor="#334155",
+                    color="white",
+                    expand=True,
+                    on_click=trigger_receipt_file_picker
+                ),
+            ], spacing=8),
+            ft.Row([
+                TextButton(
+                    "📝 Okunan Metni Göster / Düzenle",
+                    on_click=lambda e: (setattr(ocr_raw_input, "visible", not ocr_raw_input.visible), page.update())
+                ),
+                TextButton(
+                    "🔍 Metni Tekrar Analiz Et",
+                    on_click=analyze_custom_ocr_text
+                ),
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ocr_raw_input,
+        ], spacing=6),
+        padding=10,
+        border_radius=12,
+        bgcolor="#0F172A",
+        border=border.all(1, "#334155")
     )
 
     def refresh_account_dropdown():
@@ -844,21 +2137,24 @@ def main(page: ft.Page):
         ]
     )
 
-    # 2. YENİ HESAP VEYA KREDİ KARTI EKLE DİYALOGU (TOPLAM LİMİT, KULLANILABİLİR LİMİT & TAKSİTLİ DÖNEM BORCU AYRIMLI)
+    # 2. YENİ HESAP VEYA KREDİ KARTI EKLE DİYALOGU (TOPLAM LİMİT, KULLANILABİLİR LİMİT, HESAP KESİM GÜNÜ & SON ÖDEME GÜNÜ DESTEKLİ)
     new_acc_name = ft.TextField(label="Hesap / Kart Adı (örn: Ziraat, Bonus Kart)", border_radius=10)
     new_acc_type = ft.Dropdown(
         label="Hesap Türü",
         options=[
             Option("Banka", "Banka Hesabı (Vadesiz)"),
             Option("Nakit", "Nakit Cüzdan"),
-            Option("Kredi Kartı", "Kredi Kartı (Toplam & Kullanılabilir Limit)"),
+            Option("Kredi Kartı", "Kredi Kartı (Limit, Kesim & Son Ödeme Günü)"),
         ],
         value="Banka",
         border_radius=10
     )
     new_acc_balance = ft.TextField(label="Mevcut Bakiye (₺)", value="0", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, visible=True)
     new_acc_limit = ft.TextField(label="Toplam Kart Limiti (₺)", value="50000", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, visible=False)
-    new_acc_avail_limit = ft.TextField(label="Kullanılabilir Limit (₺)", value="50000", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, visible=False)
+    new_acc_avail_limit = ft.TextField(label="Kullanılabilir (Kalan) Limit (₺)", value="50000", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, visible=False)
+    new_acc_cutoff_day = ft.TextField(label="Hesap Kesim Günü (1-31)", value="15", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, expand=True, visible=False)
+    new_acc_due_day = ft.TextField(label="Son Ödeme Günü (1-31)", value="25", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, expand=True, visible=False)
+    new_acc_dates_row = ft.Row([new_acc_cutoff_day, new_acc_due_day], spacing=8, visible=False)
     new_acc_debt_installments = ft.Dropdown(
         label="Kullanılan Limit (Fark) Kaç Taksit?",
         options=[
@@ -890,7 +2186,7 @@ def main(page: ft.Page):
         visible=False
     )
     cc_info_note = ft.Text(
-        "ℹ️ Toplam Limit ile Kullanılabilir Limit arasındaki fark taksitli bloke olarak tutulur; tamamını bu ay ödemezsiniz.",
+        "ℹ️ Kredi kartı limiti kesinlikle nakit bakiyeye dahil edilmez. Güncel borcunuz ve kalan limitiniz ayrı takip edilir.",
         size=11,
         color=ACCENT,
         visible=False
@@ -908,11 +2204,11 @@ def main(page: ft.Page):
             p_debt = min(total_blocked, max(0.0, float((new_acc_period_debt.value or "0").replace(",", "."))))
             future_block = max(0.0, total_blocked - p_debt)
             cc_debt_preview.value = (
-                f"📌 Toplam Limit Blokesi: {format_tl(total_blocked)}\n"
+                f"📌 Güncel Toplam Borç: {format_tl(total_blocked)} | Kalan Limit: {format_tl(a_lim)}\n"
                 f"💳 Bu Ay Ödenecek: {format_tl(p_debt)} | ⏳ İleri Taksitler: {format_tl(future_block)}"
             )
         except Exception:
-            cc_debt_preview.value = "📌 Toplam Limit Blokesi: 0,00 ₺"
+            cc_debt_preview.value = "📌 Güncel Toplam Borç: 0,00 ₺"
         page.update()
 
     new_acc_limit.on_change = lambda e: recalculate_new_cc_period_debt(True)
@@ -925,6 +2221,9 @@ def main(page: ft.Page):
         new_acc_balance.visible = not is_cc
         new_acc_limit.visible = is_cc
         new_acc_avail_limit.visible = is_cc
+        new_acc_cutoff_day.visible = is_cc
+        new_acc_due_day.visible = is_cc
+        new_acc_dates_row.visible = is_cc
         new_acc_debt_installments.visible = is_cc
         new_acc_period_debt.visible = is_cc
         cc_debt_preview.visible = is_cc
@@ -970,6 +2269,12 @@ def main(page: ft.Page):
             except Exception:
                 avail_lim = lim
 
+            try:
+                c_day = max(1, min(31, int(new_acc_cutoff_day.value or "15")))
+                d_day = max(1, min(31, int(new_acc_due_day.value or "25")))
+            except Exception:
+                c_day, d_day = 15, 25
+
             total_blocked_debt = max(0.0, lim - avail_lim)
             try:
                 p_debt = float((new_acc_period_debt.value or "0").replace(",", "."))
@@ -978,10 +2283,10 @@ def main(page: ft.Page):
                 p_debt = 0.0
 
             cur.execute(
-                "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, color, icon) VALUES (?, ?, 0.0, ?, ?, ?, '#6366F1', 'credit_card')",
-                (name, acc_t, lim, total_blocked_debt, p_debt)
+                "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, cutoff_day, due_day, color, icon) VALUES (?, ?, 0.0, ?, ?, ?, ?, ?, '#6366F1', 'credit_card')",
+                (name, acc_t, lim, total_blocked_debt, p_debt, c_day, d_day)
             )
-            toast_msg = f"'{name}' eklendi! (Bu Ay Ödenecek: {format_tl(p_debt)} | İleri Taksit Blokesi: {format_tl(total_blocked_debt - p_debt)}) 💳"
+            toast_msg = f"'{name}' eklendi! (Kesim: Ayın {c_day}'i • Son Ödeme: Ayın {d_day}'i • Güncel Borç: {format_tl(total_blocked_debt)}) 💳"
         else:
             try:
                 bal = float(new_acc_balance.value.replace(",", "."))
@@ -990,7 +2295,7 @@ def main(page: ft.Page):
             color = "#10B981" if acc_t == "Nakit" else "#0284C7"
             icon = "payments" if acc_t == "Nakit" else "account_balance"
             cur.execute(
-                "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, color, icon) VALUES (?, ?, ?, 0.0, 0.0, 0.0, ?, ?)",
+                "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, cutoff_day, due_day, color, icon) VALUES (?, ?, ?, 0.0, 0.0, 0.0, 1, 10, ?, ?)",
                 (name, acc_t, bal, color, icon)
             )
             toast_msg = f"'{name}' hesabı eklendi! 🏦"
@@ -1002,6 +2307,8 @@ def main(page: ft.Page):
         new_acc_balance.value = "0"
         new_acc_limit.value = "50000"
         new_acc_avail_limit.value = "50000"
+        new_acc_cutoff_day.value = "15"
+        new_acc_due_day.value = "25"
         new_acc_debt_installments.value = "3"
         new_acc_period_debt.value = "0"
         close_popup(add_account_dialog)
@@ -1018,6 +2325,7 @@ def main(page: ft.Page):
                 new_acc_balance,
                 new_acc_limit,
                 new_acc_avail_limit,
+                new_acc_dates_row,
                 new_acc_debt_installments,
                 new_acc_period_debt,
                 cc_debt_preview,
@@ -1031,10 +2339,12 @@ def main(page: ft.Page):
         ]
     )
 
-    # 2A. KREDİ KARTI TOPLAM LİMİT, KULLANILABİLİR LİMİT & BU AYKİ DÖNEM BORCU DÜZENLEME DİYALOGU
+    # 2A. KREDİ KARTI LİMİT, BORÇ, HESAP KESİM GÜNÜ & SON ÖDEME GÜNÜ DÜZENLEME DİYALOGU
     active_cc_edit = {"id": None, "name": ""}
     edit_cc_total_limit = ft.TextField(label="Toplam Kart Limiti (₺)", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
-    edit_cc_avail_limit = ft.TextField(label="Kullanılabilir Limit (₺)", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
+    edit_cc_avail_limit = ft.TextField(label="Kullanılabilir (Kalan) Limit (₺)", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
+    edit_cc_cutoff_day = ft.TextField(label="Hesap Kesim Günü (1-31)", value="15", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, expand=True)
+    edit_cc_due_day = ft.TextField(label="Son Ödeme Günü (1-31)", value="25", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10, expand=True)
     edit_cc_installment_plan = ft.Dropdown(
         label="Kullanılan Limit (Fark) Kaç Taksit?",
         options=[
@@ -1064,11 +2374,11 @@ def main(page: ft.Page):
             p_debt = min(total_blocked, max(0.0, float((edit_cc_period_debt.value or "0").replace(",", "."))))
             future_block = max(0.0, total_blocked - p_debt)
             edit_cc_debt_info.value = (
-                f"📌 Toplam Limit Blokesi: {format_tl(total_blocked)}\n"
+                f"📌 Güncel Toplam Borç: {format_tl(total_blocked)} | Kalan Limit: {format_tl(a_l)}\n"
                 f"💳 Bu Ay Ödenecek: {format_tl(p_debt)} | ⏳ İleri Taksitler: {format_tl(future_block)}"
             )
         except Exception:
-            edit_cc_debt_info.value = "📌 Toplam Limit Blokesi: 0,00 ₺"
+            edit_cc_debt_info.value = "📌 Güncel Toplam Borç: 0,00 ₺"
         page.update()
 
     edit_cc_total_limit.on_change = lambda e: update_edit_cc_debt_info(True)
@@ -1076,11 +2386,13 @@ def main(page: ft.Page):
     edit_cc_installment_plan.on_change = lambda e: update_edit_cc_debt_info(True)
     edit_cc_period_debt.on_change = lambda e: (setattr(edit_cc_installment_plan, "value", "0"), update_edit_cc_debt_info(False))
 
-    def open_edit_cc_limits_dialog(card_id, card_name, total_limit, avail_limit, period_debt):
+    def open_edit_cc_limits_dialog(card_id, card_name, total_limit, avail_limit, period_debt, cutoff_day=15, due_day=25):
         active_cc_edit["id"] = card_id
         active_cc_edit["name"] = card_name
         edit_cc_total_limit.value = str(round(total_limit, 2))
         edit_cc_avail_limit.value = str(round(avail_limit, 2))
+        edit_cc_cutoff_day.value = str(int(cutoff_day or 15))
+        edit_cc_due_day.value = str(int(due_day or 25))
         edit_cc_installment_plan.value = "0"
         edit_cc_period_debt.value = str(round(period_debt, 2))
         update_edit_cc_debt_info(False)
@@ -1100,6 +2412,12 @@ def main(page: ft.Page):
             notify("Lütfen geçerli sayısal limit değerleri giriniz!", DANGER)
             return
 
+        try:
+            c_day = max(1, min(31, int(edit_cc_cutoff_day.value or "15")))
+            d_day = max(1, min(31, int(edit_cc_due_day.value or "25")))
+        except Exception:
+            c_day, d_day = 15, 25
+
         new_blocked_debt = max(0.0, t_lim - a_lim)
         try:
             p_debt = float((edit_cc_period_debt.value or "0").replace(",", "."))
@@ -1110,22 +2428,23 @@ def main(page: ft.Page):
         conn = get_db()
         cur = conn.cursor()
         cur.execute(
-            "UPDATE accounts SET total_limit = ?, current_debt = ?, period_debt = ? WHERE id = ?",
-            (t_lim, new_blocked_debt, p_debt, active_cc_edit["id"])
+            "UPDATE accounts SET total_limit = ?, current_debt = ?, period_debt = ?, cutoff_day = ?, due_day = ? WHERE id = ?",
+            (t_lim, new_blocked_debt, p_debt, c_day, d_day, active_cc_edit["id"])
         )
         conn.commit()
         conn.close()
         close_popup(edit_cc_limit_dialog)
-        notify(f"'{active_cc_edit['name']}' güncellendi! (Bu Ay Ödenecek: {format_tl(p_debt)} | İleri Taksit Blokesi: {format_tl(new_blocked_debt - p_debt)}) 💳", ACCENT)
+        notify(f"'{active_cc_edit['name']}' güncellendi! (Kesim: Ayın {c_day}'i • Son Ödeme: Ayın {d_day}'i • Güncel Borç: {format_tl(new_blocked_debt)}) 💳", ACCENT)
         render_current_view()
         page.update()
 
     edit_cc_limit_dialog = ft.AlertDialog(
-        title=ft.Text("💳 Kart Limit & Taksit Borcu Düzenle", weight=ft.FontWeight.BOLD),
+        title=ft.Text("💳 Kart Limit, Borç & Kesim Günü Düzenle", weight=ft.FontWeight.BOLD),
         content=ft.Container(
             content=ft.Column([
                 edit_cc_total_limit,
                 edit_cc_avail_limit,
+                ft.Row([edit_cc_cutoff_day, edit_cc_due_day], spacing=8),
                 edit_cc_installment_plan,
                 edit_cc_period_debt,
                 edit_cc_debt_info,
@@ -1313,10 +2632,26 @@ def main(page: ft.Page):
         )
         show_popup(cel_dialog)
 
-    # 5. YENİ ABONELİK EKLE DIALOGU
+    # 5. YENİ ABONELİK EKLE DIALOGU (OTOMATİK ÖDEME HESAP SEÇİMLİ)
     new_sub_name = ft.TextField(label="Hizmet / Abonelik Adı (örn: YouTube, Kira)", border_radius=10)
     new_sub_amount = ft.TextField(label="Aylık Tutar (₺)", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
     new_sub_day = ft.TextField(label="Ödeme Günü (Ayın 1-31'i)", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
+    new_sub_account = ft.Dropdown(label="Otomatik Ödeme Hesabı / Kartı", border_radius=10)
+
+    def refresh_sub_account_dropdown():
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, type FROM accounts ORDER BY id ASC")
+        accs = cur.fetchall()
+        conn.close()
+        opts = [Option(str(a["id"]), f"{'💳' if a['type'] == 'Kredi Kartı' else '🏦'} {a['name']} ({a['type']})") for a in accs]
+        new_sub_account.options = opts
+        if accs:
+            new_sub_account.value = str(accs[0]["id"])
+
+    def open_add_sub_dialog(e=None):
+        refresh_sub_account_dropdown()
+        show_popup(add_sub_dialog)
 
     def save_new_subscription(e):
         name = new_sub_name.value.strip()
@@ -1333,9 +2668,13 @@ def main(page: ft.Page):
             notify("Lütfen sayısal alanları kontrol edin!", DANGER)
             return
 
+        acc_id = int(new_sub_account.value) if new_sub_account.value else None
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("INSERT INTO subscriptions (name, amount, billing_day, category) VALUES (?, ?, ?, ?)", (name, amt, day, "Sabit Gider"))
+        cur.execute(
+            "INSERT INTO subscriptions (name, amount, billing_day, category, account_id, last_paid_month) VALUES (?, ?, ?, ?, ?, '')",
+            (name, amt, day, "Sabit Gider", acc_id)
+        )
         conn.commit()
         conn.close()
         
@@ -1343,20 +2682,534 @@ def main(page: ft.Page):
         new_sub_amount.value = ""
         new_sub_day.value = ""
         close_popup(add_sub_dialog)
-        notify(f"'{name}' aboneliği eklendi! 📅", ACCENT)
+        paid_now = process_due_subscriptions(silent=True)
         render_current_view()
+        if paid_now:
+            notify(f"'{name}' eklendi ve ödeme günü geldiği için bakiyeden 'Otomatik Ödeme' olarak düşüldü! ⚡", ACCENT)
+        else:
+            notify(f"'{name}' aboneliği eklendi! Ayın {day}. günü otomatik ödenecek. 📅", ACCENT)
         page.update()
 
     add_sub_dialog = ft.AlertDialog(
-        title=ft.Text("Yeni Sabit Gider / Abonelik"),
+        title=ft.Text("Yeni Otomatik Abonelik / Sabit Gider", weight=ft.FontWeight.BOLD),
         content=ft.Column([
+            ft.Text("Ödeme günü geldiğinde seçtiğiniz hesaptan otomatik düşülür ve geçmişe 'Otomatik Ödeme' olarak işlenir.", size=11.5, color=TEXT_MUTED),
             new_sub_name,
             new_sub_amount,
-            new_sub_day
-        ], tight=True, spacing=12),
+            new_sub_day,
+            new_sub_account
+        ], tight=True, spacing=10),
         actions=[
             TextButton("İptal", on_click=lambda e: close_popup(add_sub_dialog)),
             Button("Kaydet", bgcolor=PRIMARY, color="white", on_click=save_new_subscription)
+        ]
+    )
+
+    # 5B. HESAP DÖKÜMÜ / EKSTRE ANALİZİ VE TOPLU İŞLEME MODÜLÜ (MODÜL 3 - GERÇEK PDF / CSV / TXT DESTEKLİ, SIFIR RASTGELE VERİ)
+    stmt_account_dropdown = ft.Dropdown(label="İşleneceği Hesap / Kredi Kartı", border_radius=10)
+    stmt_progress = ft.ProgressBar(visible=False, color=ACCENT)
+    stmt_text_input = ft.TextField(
+        label="Ekstre / Hesap Dökümü İçeriği (PDF Dosyası Yükleyin veya Metin Yapıştırın)",
+        hint_text="Yukarıdaki '📄 PDF / Ekstre Dosyası Yükle' butonundan banka/kart ekstrenizi (.pdf, .csv, .txt) seçin veya döküm metnini buraya yapıştırın.",
+        multiline=True,
+        min_lines=5,
+        max_lines=7,
+        text_size=11.5,
+        border_radius=10
+    )
+    stmt_summary_text = ft.Text("📄 Lütfen bir PDF / CSV / TXT ekstre dosyası seçin veya hesap dökümü metninizi yapıştırın.", size=12, color=TEXT_MUTED)
+    stmt_preview_column = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=160)
+    parsed_statement_cache = {"items": [], "last_path": None}
+    # Bankaların e-ekstreleri çoğunlukla şifreli gelir (ör. TCKN'nin ilk/son hanesi, doğum tarihi)
+    stmt_password_input = ft.TextField(
+        label="PDF Şifresi (ekstre şifreliyse)",
+        password=True,
+        can_reveal_password=True,
+        dense=True,
+        text_size=12,
+        border_radius=10,
+        prefix_icon=Icons.LOCK_OUTLINE,
+    )
+    _stmt_acc_types = {}
+
+    def _stmt_selected_is_cc() -> bool:
+        return _stmt_acc_types.get(str(stmt_account_dropdown.value or "")) == "Kredi Kartı"
+
+    def parse_statement_lines(raw_text: str, is_credit_card: bool = False):
+        """
+        Gerçek PDF / CSV / TXT banka veya kredi kartı hesap dökümü satırlarını analiz eder.
+        Çok satırlı PDF tablolarını birleştirir, özet/başlık satırlarını filtreler,
+        Tarih, Açıklama, Tutar, Gelir/Gider türü ve Kategoriyi otomatik ayırt eder.
+        Kesinlikle rastgele veri üretmez.
+        """
+        import re
+        results = []
+        active_d = get_active_date()
+
+        raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not raw_lines:
+            return results
+
+        # PDF tablolarda Tarih, Açıklama ve Tutar alt alta satırlara bölünmüşse (multi-line PDF) birleştir
+        date_pat = r"(?:\b\d{2}[./\-]\d{2}[./\-]20\d{2}\b|\b20\d{2}[./\-]\d{2}[./\-]\d{2}\b)"
+        amt_pat = r"([+\-])?\s*(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})|\d+(?:[.,]\d{2}))\s*(?:TL|₺|tl|TRY)?"
+        merged_lines = []
+        i = 0
+        while i < len(raw_lines):
+            curr = raw_lines[i]
+            has_date = bool(re.search(date_pat, curr))
+            has_amt = bool(re.search(amt_pat, re.sub(date_pat, " ", curr)))
+            if has_date and not has_amt and i + 1 < len(raw_lines):
+                # Sonraki 1 veya 2 satırda yeni bir tarih yoksa ve tutar varsa birleştir
+                nxt1 = raw_lines[i + 1]
+                if not re.search(date_pat, nxt1):
+                    combined = curr + " " + nxt1
+                    if not re.search(amt_pat, re.sub(date_pat, " ", combined)) and i + 2 < len(raw_lines):
+                        nxt2 = raw_lines[i + 2]
+                        if not re.search(date_pat, nxt2) and re.search(amt_pat, nxt2):
+                            combined = combined + " " + nxt2
+                            i += 3
+                            merged_lines.append(combined)
+                            continue
+                    if re.search(amt_pat, re.sub(date_pat, " ", combined)):
+                        i += 2
+                        merged_lines.append(combined)
+                        continue
+            merged_lines.append(curr)
+            i += 1
+
+        # Karşılaştırmalar Türkçe karakterler ASCII'ye katlanarak yapılır ("ÖDEME" / "ODEME" / "ödeme" hepsi eşleşir)
+        skip_keywords = [
+            "tarih;aciklama", "tarih,aciklama", "date,description", "islem tarihi",
+            "hesap ozeti borcu", "donem borcu", "asgari odeme", "son odeme tarihi", "hesap kesim tarihi",
+            "toplam limit", "kullanilabilir limit", "nakit avans limiti", "donem ici toplam",
+            "gecen donem", "onceki donem", "devreden bakiye", "bakiye devri", "musteri no", "kart numarasi",
+            "kart no", "sayfa ", "toplam borc", "odenecek tutar", "akdi faiz", "gecikme faizi", "faiz orani",
+            "kazanilan bonus", "kazanilan puan", "toplam puan"
+        ]
+
+        for ln in merged_lines:
+            low_ln = _fold_tr(ln)
+            if any(sk in low_ln for sk in skip_keywords):
+                continue
+
+            # 1. Tarih yakala
+            row_date = None
+            d_m1 = re.search(r"(\d{2})[./\-](\d{2})[./\-](20\d{2})", ln)
+            d_m2 = re.search(r"(20\d{2})[./\-](\d{2})[./\-](\d{2})", ln)
+            if d_m1:
+                try:
+                    row_date = datetime.date(int(d_m1.group(3)), int(d_m1.group(2)), int(d_m1.group(1))).strftime("%Y-%m-%d")
+                except Exception:
+                    row_date = None
+                ln_wo_date = ln.replace(d_m1.group(0), " ")
+            elif d_m2:
+                try:
+                    row_date = datetime.date(int(d_m2.group(1)), int(d_m2.group(2)), int(d_m2.group(3))).strftime("%Y-%m-%d")
+                except Exception:
+                    row_date = None
+                ln_wo_date = ln.replace(d_m2.group(0), " ")
+            else:
+                ln_wo_date = ln
+
+            # PDF'lerde tarih olmayan rastgele bilgi satırlarını işlem sanmamak için:
+            # Eğer metin çok satırlı bir PDF ise ve satırda ne tarih ne de '|'/';' ayracı yoksa atla
+            if row_date is None:
+                if len(merged_lines) > 8 and not any(sep in ln for sep in ["|", ";", "\t"]):
+                    continue
+                row_date = active_d.strftime("%Y-%m-%d")
+
+            # İkinci bir tarih varsa (örn: İşlem Tarihi + Valör Tarihi) onu da temizle
+            ln_wo_date = re.sub(date_pat, " ", ln_wo_date)
+
+            # 2. Tutar ve +/- işareti yakala (Ondalıklı para formatı: 1.250,00 veya 845,50 veya +/-1200)
+            # (Eski desen boşluktan sonra gelen "-2.000,00" tutarını "-2" olarak okuyordu → ortak _MONEY_RE kullanılıyor)
+            ln_wo_date = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", ln_wo_date)  # saatleri temizle
+            # CSV/TSV ayraçlarını boşluğa çevir ki "-412,35" işareti kaybolmasın
+            if any(sep in ln_wo_date for sep in (";", "|", "\t")):
+                ln_wo_date = re.sub(r"[;|\t]", "  ", ln_wo_date)
+            elif ln_wo_date.count(",") >= 2 and re.search(r"\d\.\d{2}(?!\d)", ln_wo_date) and not re.search(r"\d,\d{2}(?!\d)", ln_wo_date):
+                ln_wo_date = ln_wo_date.replace(",", "  ")  # "2026-11-02,MIGROS,-412.35" tipi İngilizce CSV
+            amt_matches = list(_MONEY_RE.finditer(ln_wo_date))
+            if not amt_matches:
+                # Ondalıksız ama işaretli tutarlar (CSV: "+1200", "-350")
+                amt_matches = list(re.finditer(r"(?<![\w.,%])(?P<sign>[+\-])\s?(?P<num>\d{1,7})(?P<trail>)(?![\d.,])", ln_wo_date))
+            if not amt_matches:
+                continue
+
+            # Banka hesap dökümünde satır sonunda hem [İşlem Tutarı] hem [Kalan Bakiye] varsa ilkini (İşlem Tutarını) al
+            ln_stripped_len = len(ln_wo_date.rstrip())
+            if len(amt_matches) >= 2 and amt_matches[-1].end() >= ln_stripped_len - 6 and amt_matches[-2].end() >= ln_stripped_len - 40:
+                chosen_m = amt_matches[-2]
+            else:
+                chosen_m = amt_matches[-1]
+
+            sign_char = chosen_m.group("sign") or ("-" if chosen_m.group("trail") else "")
+            num_str = chosen_m.group("num")
+            try:
+                amt_val = parse_turkish_amount(num_str)
+            except Exception:
+                continue
+            if amt_val <= 0:
+                continue
+
+            # 3. Açıklama metnini temizle
+            desc = ln_wo_date[:chosen_m.start()].strip()
+            if len(desc) < 2:
+                desc = (ln_wo_date[:chosen_m.start()] + " " + ln_wo_date[chosen_m.end():]).strip()
+            desc = re.sub(r"[|;,\t]+", " ", desc)
+            desc = re.sub(r"\b(TL|₺|TRY|GİDER|GIDER|GELİR|GELIR|HARCAMA|ÖDEME|BORÇ|ALACAK)\b", "", desc, flags=re.IGNORECASE)
+            desc = re.sub(r"\s+", " ", desc).strip(" -•*:.,/")
+            if len(desc) < 2 or re.match(r"^[\d\s.,+\-]+$", desc):
+                continue
+
+            # 4. Gelir / Gider ayrımı
+            # Kredi kartı ekstresinde "-" tutar = kart borcuna yapılan ödeme / iade (borcu azaltır → Gelir olarak işlenir).
+            # Banka hesap dökümünde "-" tutar = hesaptan çıkan para (Gider).
+            lower_full = _fold_tr(ln)
+            income_words = ["maas", "gelen fast", "gelen eft", "gelen havale", "iade", "faiz geliri", "temettu",
+                            "yatirilan", "hesaba yatan", "para iadesi", "cashback", "burs"]
+            # Bu ifadeler yalnızca kart ekstresinde "borç ödemesi" demektir; banka dökümünde ise kartına para çıkışıdır
+            cc_payment_words = ["odeme - tesekkur", "odemeniz icin tesekkur", "tesekkur ederiz", "borc odeme", "kart odemesi"]
+            if any(w in lower_full for w in income_words) or (is_credit_card and any(w in lower_full for w in cc_payment_words)):
+                is_income = True
+            elif sign_char == "-":
+                is_income = bool(is_credit_card)
+            elif sign_char == "+":
+                is_income = not is_credit_card
+            else:
+                is_income = False
+
+            t_type = "Gelir" if is_income else "Gider"
+            cat = guess_category_from_text(desc, is_income=is_income)
+            results.append({
+                "date": row_date,
+                "title": desc[:65],
+                "amount": amt_val,
+                "type": t_type,
+                "category": cat
+            })
+        return results
+
+    def run_statement_analysis(e=None):
+        raw = (stmt_text_input.value or "").strip()
+        stmt_progress.visible = False
+        if not raw:
+            parsed_statement_cache["items"] = []
+            stmt_preview_column.controls.clear()
+            stmt_summary_text.value = "⚠️ Lütfen önce bir PDF / CSV / TXT ekstre dosyası yükleyin veya döküm metni yapıştırın."
+            stmt_summary_text.color = WARNING
+            page.update()
+            return
+
+        items = parse_statement_lines(raw, is_credit_card=_stmt_selected_is_cc())
+        parsed_statement_cache["items"] = items
+        stmt_preview_column.controls.clear()
+
+        if not items:
+            stmt_summary_text.value = "⚠️ Yüklenen veride geçerli bir işlem satırı (Tarih - Açıklama - Tutar) bulunamadı."
+            stmt_summary_text.color = WARNING
+            page.update()
+            return
+
+        inc_total = sum(x["amount"] for x in items if x["type"] == "Gelir")
+        exp_total = sum(x["amount"] for x in items if x["type"] == "Gider")
+        inc_cnt = sum(1 for x in items if x["type"] == "Gelir")
+        exp_cnt = sum(1 for x in items if x["type"] == "Gider")
+
+        stmt_summary_text.value = (
+            f"✅ {len(items)} gerçek işlem ayrıştırıldı: "
+            f"{inc_cnt} Gelir (+{format_tl(inc_total)}) • "
+            f"{exp_cnt} Gider (-{format_tl(exp_total)})"
+        )
+        stmt_summary_text.color = ACCENT
+
+        for idx, it in enumerate(items, 1):
+            is_inc = it["type"] == "Gelir"
+            stmt_preview_column.controls.append(
+                ft.Container(
+                    content=ft.Row([
+                        ft.Text(f"{idx}. {it['date']} • {it['title']} ({it['category']})", size=11.5, color="white", expand=True),
+                        ft.Text(
+                            f"{'+' if is_inc else '-'}{format_tl(it['amount'])}",
+                            size=12,
+                            weight=ft.FontWeight.BOLD,
+                            color=ACCENT if is_inc else DANGER
+                        )
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    padding=pad.symmetric(horizontal=10, vertical=6),
+                    border_radius=8,
+                    bgcolor="#0F172A",
+                    border=border.all(1, "#334155")
+                )
+            )
+        page.update()
+
+    def process_statement_file_path(f_path: str):
+        """Seçilen gerçek PDF, CSV veya TXT hesap dökümü dosyasını okur ve analiz eder. Asla rastgele veri eklemez."""
+        if not f_path or not os.path.exists(f_path):
+            stmt_progress.visible = False
+            page.update()
+            return
+
+        f_name = os.path.basename(f_path)
+        ext = os.path.splitext(f_name)[1].lower()
+        stmt_progress.visible = True
+        stmt_summary_text.color = ACCENT
+        stmt_summary_text.value = f"⏳ '{f_name}' dosyası okunuyor ve analiz ediliyor..."
+        page.update()
+
+        parsed_statement_cache["last_path"] = f_path
+
+        def _worker():
+            content = ""
+            if ext == ".pdf":
+                pw = (stmt_password_input.value or "").strip()
+                is_cc = _stmt_selected_is_cc()
+                # İki okuma modu dene (tablo düzeni korunmuş / düz metin); daha çok işlem çıkaranı kullan
+                content = extract_text_from_pdf_file(f_path, password=pw, layout=True)
+                meta_first = dict(_ocr_meta)
+                if content and meta_first.get("engine") == "PDF metni":
+                    plain = extract_text_from_pdf_file(f_path, password=pw, layout=False)
+                    if plain and len(parse_statement_lines(plain, is_cc)) > len(parse_statement_lines(content, is_cc)):
+                        content = plain
+                _ocr_meta.update(meta_first)
+                if not content and _ocr_meta.get("locked"):
+                    stmt_progress.visible = False
+                    stmt_summary_text.color = WARNING
+                    if _ocr_meta.get("crypto_missing"):
+                        stmt_summary_text.value = "🔒 Şifreli PDF için 'cryptography' paketi gerekli: pip install cryptography"
+                    elif pw:
+                        stmt_summary_text.value = f"🔒 '{f_name}' için girilen şifre yanlış. Şifreyi kontrol edip dosyayı tekrar seçin."
+                    else:
+                        stmt_summary_text.value = f"🔒 '{f_name}' şifreli. Yukarıya PDF şifresini yazıp dosyayı tekrar seçin (bankalar genelde TCKN hanelerini kullanır)."
+                    page.update()
+                    notify("🔒 Ekstre PDF'i şifreli — şifreyi girip tekrar deneyin.", WARNING)
+                    return
+            else:
+                try:
+                    with open(f_path, "r", encoding="utf-8") as sf:
+                        content = sf.read()
+                except UnicodeDecodeError:
+                    try:
+                        with open(f_path, "r", encoding="cp1254", errors="ignore") as sf:
+                            content = sf.read()
+                    except Exception:
+                        content = ""
+                except Exception:
+                    content = ""
+
+            stmt_progress.visible = False
+            content = (content or "").strip()
+            if not content:
+                stmt_summary_text.color = DANGER
+                stmt_summary_text.value = f"❌ '{f_name}' dosyasından metin okunamadı. Şifresiz bir PDF, CSV veya TXT seçtiğinizden emin olun."
+                page.update()
+                notify(f"'{f_name}' dosyası okunamadı!", DANGER)
+                return
+
+            stmt_text_input.value = content
+            run_statement_analysis()
+            cnt = len(parsed_statement_cache["items"])
+            if cnt > 0:
+                notify(f"📄 '{f_name}' yüklendi: {cnt} adet gerçek işlem ayrıştırıldı!", ACCENT)
+            else:
+                notify(f"📄 '{f_name}' okundu ancak standart işlem satırı tespit edilemedi. Metni kontrol edebilirsiniz.", WARNING)
+
+        _run_bg(_worker)
+
+    def trigger_statement_file_picker(e=None):
+        """Kullanıcının cihazından gerçek .pdf, .csv veya .txt hesap dökümü seçmesini sağlar. Asla rastgele veri eklemez."""
+        is_mobile_or_web = (
+            _is_mobile_platform()
+            or bool(getattr(page, "web", False))
+        )
+        if is_mobile_or_web:
+            if pick_file_native("statement"):
+                return
+            if open_external_url(f"{get_bridge_base_url()}/statement"):
+                return
+            notify("Dosya seçici bu cihazda açılamadı.", DANGER)
+            return
+
+        def _open_tk_stmt_dialog():
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                f_path = filedialog.askopenfilename(
+                    parent=root,
+                    title="Hesap Dökümü / Ekstre Dosyası (.pdf, .csv, .txt) Seçin",
+                    filetypes=[
+                        ("PDF ve Ekstre Dosyaları", "*.pdf *.csv *.txt *.log"),
+                        ("PDF Dosyası", "*.pdf"),
+                        ("CSV / Metin", "*.csv *.txt"),
+                        ("Tüm Dosyalar", "*.*")
+                    ]
+                )
+                root.destroy()
+                if f_path and os.path.exists(f_path):
+                    process_statement_file_path(f_path)
+                else:
+                    stmt_progress.visible = False
+                    page.update()
+            except Exception as ex:
+                notify(f"Dosya seçici açılamadı: {ex}", DANGER)
+
+        _run_bg(_open_tk_stmt_dialog)
+
+    def clear_statement_analyzer(e=None):
+        stmt_text_input.value = ""
+        parsed_statement_cache["items"] = []
+        stmt_preview_column.controls.clear()
+        stmt_summary_text.value = "📄 Lütfen bir PDF / CSV / TXT ekstre dosyası seçin veya hesap dökümü metninizi yapıştırın."
+        stmt_summary_text.color = TEXT_MUTED
+        page.update()
+
+    def import_parsed_statement_submit(e=None):
+        if not parsed_statement_cache["items"]:
+            run_statement_analysis()
+        items = parsed_statement_cache["items"]
+        if not items:
+            notify("İşlenecek ekstre verisi bulunamadı! Lütfen önce PDF/CSV yükleyin.", DANGER)
+            return
+        if not stmt_account_dropdown.value:
+            notify("Lütfen işlemlerin aktarılacağı hesabı/kartı seçin!", WARNING)
+            return
+
+        acc_id = int(stmt_account_dropdown.value)
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM accounts WHERE id = ?", (acc_id,))
+        acc = cur.fetchone()
+        if not acc:
+            conn.close()
+            notify("Seçili hesap bulunamadı!", DANGER)
+            return
+
+        is_cc = (acc["type"] == "Kredi Kartı")
+        imported_count = 0
+        skipped_dupes = 0
+        for it in items:
+            amt = it["amount"]
+            t_type = it["type"]
+            # Aynı ekstre ikinci kez yüklenirse bakiye iki kez düşmesin
+            cur.execute(
+                "SELECT 1 FROM transactions WHERE account_id = ? AND date = ? AND title = ? AND ABS(amount - ?) < 0.005 AND type = ? LIMIT 1",
+                (acc_id, it["date"], it["title"], amt, t_type)
+            )
+            if cur.fetchone():
+                skipped_dupes += 1
+                continue
+            if is_cc:
+                if t_type == "Gider":
+                    cur.execute(
+                        "UPDATE accounts SET current_debt = current_debt + ?, period_debt = period_debt + ? WHERE id = ?",
+                        (amt, amt, acc_id)
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE accounts SET current_debt = MAX(0.0, current_debt - ?), period_debt = MAX(0.0, period_debt - ?) WHERE id = ?",
+                        (amt, amt, acc_id)
+                    )
+            else:
+                if t_type == "Gider":
+                    cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, acc_id))
+                else:
+                    cur.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amt, acc_id))
+
+            cur.execute("""
+                INSERT INTO transactions (
+                    account_id, title, amount, category, date, type,
+                    total_installments, installment_index, is_shared, my_share, receivable_amount
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?, 0.0)
+            """, (acc_id, it["title"], amt, it["category"], it["date"], t_type, amt))
+            imported_count += 1
+
+        conn.commit()
+        conn.close()
+
+        stmt_text_input.value = ""
+        parsed_statement_cache["items"] = []
+        stmt_preview_column.controls.clear()
+        close_popup(statement_analyzer_dialog)
+        render_current_view()
+        dupe_note = f" ({skipped_dupes} kayıt zaten vardı, atlandı)" if skipped_dupes else ""
+        notify(f"🎉 Toplam {imported_count} adet ekstre kalemi ayrıştırılarak veritabanına işlendi!{dupe_note}", ACCENT)
+        page.update()
+
+    def open_statement_analyzer_dialog(e=None):
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, type FROM accounts ORDER BY id ASC")
+        accs = cur.fetchall()
+        conn.close()
+        stmt_account_dropdown.options = [
+            Option(str(a["id"]), f"{'💳' if a['type'] == 'Kredi Kartı' else '🏦'} {a['name']} ({a['type']})")
+            for a in accs
+        ]
+        _stmt_acc_types.clear()
+        _stmt_acc_types.update({str(a["id"]): a["type"] for a in accs})
+        if accs and str(stmt_account_dropdown.value or "") not in _stmt_acc_types:
+            stmt_account_dropdown.value = str(accs[0]["id"])
+        show_popup(statement_analyzer_dialog)
+
+    def _on_stmt_account_change(e=None):
+        # Kredi kartı ↔ banka hesabı değişince "-" tutarların anlamı değişir → yeniden analiz et
+        if (stmt_text_input.value or "").strip():
+            run_statement_analysis()
+
+    try:
+        stmt_account_dropdown.on_change = _on_stmt_account_change
+        if hasattr(stmt_account_dropdown, "on_select"):
+            stmt_account_dropdown.on_select = _on_stmt_account_change
+    except Exception:
+        pass
+
+    statement_analyzer_dialog = ft.AlertDialog(
+        title=ft.Row([
+            ft.Icon(Icons.PICTURE_AS_PDF, color=ACCENT, size=22),
+            ft.Text("PDF Ekstre & Hesap Dökümü Analizi", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+        ], spacing=8),
+        content=ft.Container(
+            content=ft.Column([
+                ft.Text(
+                    "Banka veya kredi kartı ekstrenizi PDF (.pdf), CSV veya TXT dosyası olarak yükleyin; gelir ve gider kalemleri otomatik ayrıştırılır:",
+                    size=11.5,
+                    color=TEXT_MUTED
+                ),
+                stmt_account_dropdown,
+                ft.Text("💡 Kredi kartı seçiliyse eksi (-) tutarlar kart borcuna ödeme/iade, banka hesabı seçiliyse harcama sayılır.", size=10.5, color=TEXT_MUTED),
+                stmt_password_input,
+                ft.Row([
+                    Button(
+                        "📄 PDF / Ekstre Dosyası Yükle (.pdf, .csv, .txt)",
+                        bgcolor=PRIMARY,
+                        color="white",
+                        expand=True,
+                        on_click=trigger_statement_file_picker
+                    ),
+                    ft.IconButton(
+                        icon=Icons.DELETE_OUTLINE,
+                        icon_color=TEXT_MUTED,
+                        tooltip="Metni ve Listeyi Temizle",
+                        on_click=clear_statement_analyzer
+                    ),
+                ], spacing=6),
+                stmt_progress,
+                stmt_text_input,
+                Button("🔍 Gelir / Gider Kalemlerini Analiz Et", bgcolor="#334155", color="white", on_click=run_statement_analysis),
+                stmt_summary_text,
+                stmt_preview_column,
+            ], spacing=8, scroll=ft.ScrollMode.AUTO),
+            width=370,
+            height=480
+        ),
+        actions=[
+            TextButton("İptal", on_click=lambda e: close_popup(statement_analyzer_dialog)),
+            Button("✅ Tümünü Veritabanına İşle", bgcolor=ACCENT, color="white", on_click=import_parsed_statement_submit)
         ]
     )
 
@@ -1386,9 +3239,29 @@ def main(page: ft.Page):
         cur.execute("DELETE FROM subscriptions")
         cur.execute("DELETE FROM savings_goals")
         cur.execute("DELETE FROM accounts")
+        cur.execute("DELETE FROM custom_investments")
+        cur.execute("UPDATE precious_metals SET grams = 0.0, updated_at = ''")
+        cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', '0.0')")
         conn.commit()
         conn.close()
-        notify("Tüm bankalar, hesaplar ve veriler sıfırlandı! 🔄", DANGER)
+        notify("Tüm bankalar, hesaplar, yatırım varlıkları, yatırım havuzu ve veriler sıfırlandı! 🔄", DANGER)
+
+    def reset_investments_data():
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM custom_investments")
+        cur.execute("UPDATE precious_metals SET grams = 0.0, updated_at = ''")
+        conn.commit()
+        conn.close()
+        notify("Tüm yatırım varlıkları sıfırlandı! 📈", WARNING)
+
+    def delete_single_investment(inv_id, inv_name):
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM custom_investments WHERE id = ?", (inv_id,))
+        conn.commit()
+        conn.close()
+        notify(f"'{inv_name}' varlığı portföyden silindi! 🗑️", ACCENT)
 
     def reset_goals_data():
         conn = get_db()
@@ -1524,6 +3397,12 @@ def main(page: ft.Page):
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Birikim Hedeflerini Sıfırla", "Tüm birikim hedefleriniz silinecektir. Emin misiniz?", reset_goals_data))
                 ),
                 Button(
+                    "📈 Sadece Yatırım Varlıklarını Sıfırla",
+                    bgcolor="#1E293B",
+                    color="white",
+                    on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Yatırım Varlıklarını Sıfırla", "Eklediğiniz tüm yatırım varlıkları (Hisse, Fon, Kripto, Döviz, Altın vb.) silinecektir. Emin misiniz?", reset_investments_data))
+                ),
+                Button(
                     "💳 Sadece İşlem & Taksitleri Sıfırla",
                     bgcolor="#1E293B",
                     color="white",
@@ -1625,7 +3504,13 @@ def main(page: ft.Page):
         cur.execute("SELECT billing_day, name FROM subscriptions")
         sub_days = {}
         for s in cur.fetchall():
-            sub_days.setdefault(s["billing_day"], []).append(s["name"])
+            sub_days.setdefault(s["billing_day"], []).append(f"Abonelik: {s['name']}")
+        cur.execute("SELECT name, cutoff_day, due_day FROM accounts WHERE type = 'Kredi Kartı'")
+        for cc_row in cur.fetchall():
+            c_d = int(cc_row["cutoff_day"] if "cutoff_day" in cc_row.keys() and cc_row["cutoff_day"] else 15)
+            d_d = int(cc_row["due_day"] if "due_day" in cc_row.keys() and cc_row["due_day"] else 25)
+            sub_days.setdefault(c_d, []).append(f"✂️ {cc_row['name']} Hesap Kesim")
+            sub_days.setdefault(d_d, []).append(f"⏳ {cc_row['name']} Son Ödeme")
         conn.close()
 
         day_headers = ft.Row([
@@ -1716,6 +3601,1408 @@ def main(page: ft.Page):
         ]
     )
 
+    # 8. ÖZEL YATIRIM VARLIKLARI PORTFÖYÜ (FON, HİSSE SENEDİ, KRİPTO, DÖVİZ, ALTIN/GÜMÜŞ, GAYRİMENKUL VB. - FİYAT TAKİPSİZ, SADECE MİKTAR/ADET)
+    INVESTMENT_CATEGORIES = [
+        ("Hisse Senedi", "📈 Hisse Senedi", "#38BDF8", "Lot / Adet"),
+        ("Yatırım Fonu", "📊 Yatırım Fonu (TEFAS / BES)", "#818CF8", "Pay / Adet"),
+        ("Değerli Maden (Altın/Gümüş)", "🪙 Değerli Maden (Altın / Gümüş)", "#F59E0B", "Gram"),
+        ("Kripto Varlık", "₿ Kripto Varlık", "#F97316", "Adet / Coin"),
+        ("Döviz / Eurobond", "💵 Döviz / Eurobond", "#10B981", "Birim / Adet"),
+        ("Gayrimenkul / Arsa", "🏠 Gayrimenkul / Arsa", "#EC4899", "Adet / m²"),
+        ("Diğer Yatırım", "💎 Diğer Yatırım Varlığı", "#94A3B8", "Adet"),
+    ]
+
+    active_inv_edit = {"id": None}
+    inv_name_input = ft.TextField(
+        label="Varlık Adı (Örn: THYAO Hisse, Eurobond, Gram Altın, BTC)",
+        hint_text="Örn: THYAO Hisse, TCD Fon, Gram Altın, 100$ Döviz",
+        border_radius=10
+    )
+    inv_category_dropdown = ft.Dropdown(
+        label="Yatırım Kategorisi",
+        border_radius=10,
+        value="Hisse Senedi",
+        options=[Option(k, lbl) for k, lbl, _, _ in INVESTMENT_CATEGORIES]
+    )
+    inv_quantity_input = ft.TextField(
+        label="Miktar / Adet",
+        hint_text="Örn: 150, 15.5, 0.25",
+        keyboard_type=ft.KeyboardType.NUMBER,
+        border_radius=10,
+        expand=True
+    )
+    inv_unit_input = ft.TextField(
+        label="Birim (Adet, Lot, Gram, Pay vb.)",
+        hint_text="Örn: Lot, Adet, Gram, Pay, USD",
+        value="Lot / Adet",
+        border_radius=10,
+        width=145
+    )
+
+    def _on_inv_cat_change(e):
+        chosen = inv_category_dropdown.value
+        for k, _, _, default_unit in INVESTMENT_CATEGORIES:
+            if k == chosen:
+                if not active_inv_edit["id"]:
+                    inv_unit_input.value = default_unit
+                    try:
+                        inv_unit_input.update()
+                    except Exception:
+                        pass
+                break
+
+    inv_category_dropdown.on_change = _on_inv_cat_change
+
+    def open_investment_asset_dialog(edit_item=None, preset_cat=None):
+        if edit_item and isinstance(edit_item, dict):
+            active_inv_edit["id"] = edit_item.get("id")
+            inv_name_input.value = str(edit_item.get("name") or "")
+            inv_category_dropdown.value = str(edit_item.get("category") or "Hisse Senedi")
+            q_v = float(edit_item.get("quantity") or 0.0)
+            inv_quantity_input.value = str(int(q_v)) if q_v == int(q_v) else str(q_v).rstrip("0").rstrip(".")
+            inv_unit_input.value = str(edit_item.get("unit") or "Adet")
+            inv_asset_dialog.title = ft.Row([
+                ft.Icon(Icons.EDIT, color="#38BDF8", size=22),
+                ft.Text("Yatırım Varlığını Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ], spacing=8)
+        else:
+            active_inv_edit["id"] = None
+            inv_name_input.value = ""
+            cat_val = preset_cat if preset_cat else "Hisse Senedi"
+            inv_category_dropdown.value = cat_val
+            inv_quantity_input.value = ""
+            default_u = "Lot / Adet"
+            for k, _, _, du in INVESTMENT_CATEGORIES:
+                if k == cat_val:
+                    default_u = du
+                    break
+            inv_unit_input.value = default_u
+            inv_asset_dialog.title = ft.Row([
+                ft.Icon(Icons.ADD_CHART, color=ACCENT, size=22),
+                ft.Text("Yeni Yatırım Varlığı Ekle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ], spacing=8)
+        show_popup(inv_asset_dialog)
+
+    def open_metals_dialog(e=None):
+        open_investment_asset_dialog(preset_cat="Değerli Maden (Altın/Gümüş)")
+
+    def apply_quick_asset_preset(p_name, p_cat, p_unit):
+        inv_name_input.value = p_name
+        inv_category_dropdown.value = p_cat
+        inv_unit_input.value = p_unit
+        page.update()
+
+    def save_investment_asset_submit(e):
+        name_val = (inv_name_input.value or "").strip()
+        if not name_val:
+            notify("Lütfen varlığın adını yazın (Örn: THYAO Hisse, Eurobond, Gram Altın)!", DANGER)
+            return
+        cat_val = (inv_category_dropdown.value or "Diğer Yatırım").strip()
+        unit_val = (inv_unit_input.value or "Adet").strip() or "Adet"
+        try:
+            qty_val = float((inv_quantity_input.value or "0").replace(",", ".").strip())
+        except Exception:
+            notify("Lütfen geçerli bir miktar / adet girin!", DANGER)
+            return
+        if qty_val <= 0:
+            notify("Miktar / adet 0'dan büyük olmalıdır!", DANGER)
+            return
+
+        now_str = get_active_date().strftime("%Y-%m-%d")
+        conn = get_db()
+        cur = conn.cursor()
+        if active_inv_edit["id"]:
+            cur.execute(
+                "UPDATE custom_investments SET name = ?, category = ?, quantity = ?, unit = ?, updated_at = ? WHERE id = ?",
+                (name_val, cat_val, qty_val, unit_val, now_str, active_inv_edit["id"])
+            )
+            msg = f"'{name_val}' güncellendi: {format_asset_quantity(qty_val, unit_val, True)} 📈"
+        else:
+            # Aynı isim ve kategoride varlık varsa üzerine ekleyebilir veya yeni satır açabiliriz; kullanıcı güncellemeyi kolay yapsın diye kontrol edelim
+            cur.execute("SELECT id, quantity FROM custom_investments WHERE LOWER(name) = LOWER(?) AND category = ?", (name_val, cat_val))
+            existing = cur.fetchone()
+            if existing:
+                new_total_q = float(existing["quantity"] or 0.0) + qty_val
+                cur.execute(
+                    "UPDATE custom_investments SET quantity = ?, unit = ?, updated_at = ? WHERE id = ?",
+                    (new_total_q, unit_val, now_str, existing["id"])
+                )
+                msg = f"'{name_val}' miktarına eklendi! Yeni toplam: {format_asset_quantity(new_total_q, unit_val, True)} 📈"
+            else:
+                cur.execute(
+                    "INSERT INTO custom_investments (name, category, quantity, unit, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (name_val, cat_val, qty_val, unit_val, now_str)
+                )
+                msg = f"'{name_val}' ({cat_val}) portföye eklendi: {format_asset_quantity(qty_val, unit_val, True)} 📈"
+        conn.commit()
+        conn.close()
+        close_popup(inv_asset_dialog)
+        notify(msg, ACCENT)
+        render_current_view()
+        page.update()
+
+    inv_asset_dialog = ft.AlertDialog(
+        title=ft.Row([
+            ft.Icon(Icons.ADD_CHART, color=ACCENT, size=24),
+            ft.Text("Yatırım Varlığı Ekle / Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+        ], spacing=8),
+        content=ft.Container(
+            content=ft.Column([
+                ft.Text(
+                    "İstediğiniz yatırım türünü (Fon, Hisse Senedi, Kripto, Döviz, Eurobond, Altın/Gümüş, Gayrimenkul vb.) kendi adı, kategorisi ve miktar/adetiyle ekleyin. Fiyat takibi yapılmaz, doğrudan girdiğiniz miktar listelenir:",
+                    size=11.5,
+                    color=TEXT_MUTED
+                ),
+                ft.Row([
+                    TextButton("📈 THYAO", on_click=lambda e: apply_quick_asset_preset("THYAO Hisse", "Hisse Senedi", "Lot")),
+                    TextButton("📊 Fon", on_click=lambda e: apply_quick_asset_preset("Yatırım Fonu", "Yatırım Fonu", "Pay")),
+                    TextButton("🪙 Altın", on_click=lambda e: apply_quick_asset_preset("Gram Altın", "Değerli Maden (Altın/Gümüş)", "Gram")),
+                    TextButton("💵 Eurobond", on_click=lambda e: apply_quick_asset_preset("Eurobond", "Döviz / Eurobond", "Adet")),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                inv_name_input,
+                inv_category_dropdown,
+                ft.Row([
+                    inv_quantity_input,
+                    inv_unit_input,
+                ], spacing=8),
+            ], tight=True, spacing=10, scroll=ft.ScrollMode.AUTO),
+            width=365,
+        ),
+        actions=[
+            TextButton("İptal", on_click=lambda e: close_popup(inv_asset_dialog)),
+            Button("Kaydet", bgcolor=ACCENT, color="white", on_click=save_investment_asset_submit),
+        ]
+    )
+
+    # 9. AYRI YATIRIM HAVUZU (ANA BÜTÇEDEN YATIRIM BÜTÇESİNE AKTARIM / GERİ ÇEKİM)
+    inv_pool_mode = {"direction": "to_pool"}  # 'to_pool' (Ana Bakiyeden Havuza) veya 'to_cash' (Havuzdan Ana Bakiyeye)
+    inv_pool_source_dropdown = ft.Dropdown(label="Ana Nakit / Banka Hesabı Seçin", border_radius=10)
+    inv_pool_amount_input = ft.TextField(label="Aktarılacak Tutar (₺)", hint_text="Örn: 2500", keyboard_type=ft.KeyboardType.NUMBER, border_radius=10)
+    inv_pool_info_label = ft.Text("", size=11.5, color=ACCENT)
+
+    def open_investment_pool_dialog(direction="to_pool"):
+        inv_pool_mode["direction"] = direction
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, type, balance FROM accounts WHERE type IN ('Nakit', 'Banka') ORDER BY id ASC")
+        liq_accs = cur.fetchall()
+        conn.close()
+
+        if not liq_accs:
+            notify("Önce en az bir Nakit veya Banka hesabı eklemelisiniz!", DANGER)
+            return
+
+        inv_pool_source_dropdown.options = [
+            Option(str(a["id"]), f"{a['name']} ({a['type']} • {format_tl(a['balance'])})")
+            for a in liq_accs
+        ]
+        inv_pool_source_dropdown.value = str(liq_accs[0]["id"])
+        inv_pool_amount_input.value = ""
+        current_pool = get_investment_pool_balance()
+
+        if direction == "to_pool":
+            inv_pool_dialog.title = ft.Row([
+                ft.Icon(Icons.TRENDING_UP, color=ACCENT, size=22),
+                ft.Text("Yatırım Havuzuna Bütçe Ayır", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ], spacing=8)
+            inv_pool_source_dropdown.label = "Tutarın Düşüleceği Ana Nakit/Banka Hesabı"
+            inv_pool_info_label.value = f"💼 Mevcut Yatırım Havuzu: {format_tl(current_pool)}\nSeçtiğiniz hesaptan düşülen tutar ana harcama bütçenizden ayrılarak Yatırım Havuzuna aktarılır."
+        else:
+            inv_pool_dialog.title = ft.Row([
+                ft.Icon(Icons.SWAP_HORIZ, color=WARNING, size=22),
+                ft.Text("Yatırım Havuzundan Nakde Aktar", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ], spacing=8)
+            inv_pool_source_dropdown.label = "Tutarın Ekleneceği Ana Nakit/Banka Hesabı"
+            inv_pool_info_label.value = f"💼 Mevcut Yatırım Havuzu: {format_tl(current_pool)}\nYatırım havuzundaki tutarı tekrar ana harcama hesabınıza geri aktarabilirsiniz."
+
+        show_popup(inv_pool_dialog)
+
+    def submit_investment_pool_transfer(e):
+        if not inv_pool_source_dropdown.value:
+            notify("Lütfen bir Nakit/Banka hesabı seçin!", DANGER)
+            return
+        try:
+            amt = float((inv_pool_amount_input.value or "0").replace(",", ".").strip())
+        except Exception:
+            notify("Lütfen geçerli bir tutar girin!", DANGER)
+            return
+        if amt <= 0:
+            notify("Aktarılacak tutar 0'dan büyük olmalıdır!", DANGER)
+            return
+
+        acc_id = int(inv_pool_source_dropdown.value)
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, balance FROM accounts WHERE id = ?", (acc_id,))
+        acc = cur.fetchone()
+        if not acc:
+            conn.close()
+            notify("Hesap bulunamadı!", DANGER)
+            return
+
+        current_pool = get_investment_pool_balance()
+        today_str = get_active_date().strftime("%Y-%m-%d")
+
+        if inv_pool_mode["direction"] == "to_pool":
+            if amt > float(acc["balance"] or 0.0):
+                conn.close()
+                notify(f"Yetersiz bakiye! '{acc['name']}' hesabında {format_tl(acc['balance'])} bulunuyor.", DANGER)
+                return
+            cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, acc_id))
+            new_pool = current_pool + amt
+            cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', ?)", (str(new_pool),))
+            cur.execute("""
+                INSERT INTO transactions (
+                    account_id, title, amount, category, date, type,
+                    total_installments, installment_index, is_shared, my_share, receivable_amount
+                ) VALUES (?, ?, ?, 'Yatırım Havuzu Aktarımı', ?, 'Gider', 1, 1, 0, ?, 0.0)
+            """, (acc_id, f"💼 Yatırım Havuzuna Aktarım ({acc['name']})", amt, today_str, amt))
+            conn.commit()
+            conn.close()
+            close_popup(inv_pool_dialog)
+            notify(f"{format_tl(amt)} ana bütçeden düşülerek 'Yatırım İçin Ayrılan Bütçe' havuzuna aktarıldı! 💼", ACCENT)
+        else:
+            if amt > current_pool:
+                conn.close()
+                notify(f"Yatırım havuzunda yalnızca {format_tl(current_pool)} bulunuyor!", DANGER)
+                return
+            cur.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amt, acc_id))
+            new_pool = max(0.0, current_pool - amt)
+            cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', ?)", (str(new_pool),))
+            cur.execute("""
+                INSERT INTO transactions (
+                    account_id, title, amount, category, date, type,
+                    total_installments, installment_index, is_shared, my_share, receivable_amount
+                ) VALUES (?, ?, ?, 'Yatırım Havuzu Aktarımı', ?, 'Gelir', 1, 1, 0, ?, 0.0)
+            """, (acc_id, f"💼 Yatırım Havuzundan İade ({acc['name']})", amt, today_str, amt))
+            conn.commit()
+            conn.close()
+            close_popup(inv_pool_dialog)
+            notify(f"{format_tl(amt)} Yatırım Havuzundan '{acc['name']}' hesabına geri aktarıldı! 💰", ACCENT)
+
+        render_current_view()
+        page.update()
+
+    inv_pool_dialog = ft.AlertDialog(
+        title=ft.Text("💼 Yatırım Havuzu Transferi", weight=ft.FontWeight.BOLD),
+        content=ft.Container(
+            content=ft.Column([
+                inv_pool_info_label,
+                inv_pool_source_dropdown,
+                inv_pool_amount_input,
+            ], tight=True, spacing=10),
+            width=350,
+        ),
+        actions=[
+            TextButton("İptal", on_click=lambda e: close_popup(inv_pool_dialog)),
+            Button("Transferi Onayla", bgcolor=PRIMARY, color="white", on_click=submit_investment_pool_transfer),
+        ]
+    )
+
+    # 10. GİZLİLİK MODU (MASKELEME ANAHTARI)
+    def toggle_privacy_mode(e=None):
+        new_masked = not PRIVACY_STATE.get("masked", False)
+        set_privacy_state(new_masked)
+        render_current_view()
+        notify(
+            "🔒 Gizlilik Modu Aktif: Tüm bakiye, varlık ve işlem tutarları gizlendi (****)." if new_masked
+            else "👁️ Gizlilik Modu Kapatıldı: Tüm tutarlar görünür.",
+            ACCENT if not new_masked else "#6366F1"
+        )
+        page.update()
+
+    # ==========================================
+    # 11. FİNANSKOÇ ASİSTAN BOTU (ÇEVRİMDIŞI DOĞAL DİL KOMUT AYRIŞTIRICI / OFFLINE NLP ENGINE)
+    # ==========================================
+    ASSISTANT_WELCOME_TEXT = (
+        "Merhaba! Ben **FinansKoç Asistan Botu** 🤖✨\n"
+        "Menüler arasında gezmeden Türkçe doğal cümlelerle **tüm sekmelerdeki** işlemlerini benimle sohbet ederek yapabilirsin.\n\n"
+        "💡 **Örnek Komutlar:**\n"
+        "• *\"Bugün markete 450 TL harcadım\"* / *\"Maaştan 25.000 TL gelir ekle\"*\n"
+        "• *\"Garanti kartıma 1.200 TL harcama yaz\"* / *\"Kart borcum ne kadar?\"*\n"
+        "• *\"Her ayın 15'inde 200 TL Spotify aboneliği ekle\"*\n"
+        "• *\"Ahmet ile 1.200 TL ortak yemek harcadık\"* / *\"Burak'tan 500 TL alacak ekle\"*\n"
+        "• *\"50.000 TL Tatil birikim hedefi ekle\"* / *\"Tatil hedefine 2.500 TL birikim ekle\"*\n"
+        "• *\"Ana hesaptan yatırıma 3.000 TL aktar\"* / *\"Portföyüme 5 gram altın ekle\"* / *\"2 adet THYAO hissesi ekle\"*\n"
+        "• *\"Bugün ne kadar harcayabilirim?\"* / *\"Bakiyeleri gizle\"*"
+    )
+
+    def ensure_assistant_welcome():
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM assistant_messages")
+            cnt = cur.fetchone()[0] or 0
+            if cnt == 0:
+                now_str = datetime.datetime.now().strftime("%H:%M")
+                cur.execute(
+                    "INSERT INTO assistant_messages (sender, message, created_at) VALUES ('bot', ?, ?)",
+                    (ASSISTANT_WELCOME_TEXT, now_str)
+                )
+                conn.commit()
+            conn.close()
+        except Exception:
+            pass
+
+    ensure_assistant_welcome()
+
+    def save_assistant_message(sender: str, msg_text: str):
+        try:
+            now_str = datetime.datetime.now().strftime("%H:%M")
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO assistant_messages (sender, message, created_at) VALUES (?, ?, ?)",
+                (sender, msg_text, now_str)
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+
+    def clear_assistant_history(e=None):
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("DELETE FROM assistant_messages")
+            now_str = datetime.datetime.now().strftime("%H:%M")
+            cur.execute(
+                "INSERT INTO assistant_messages (sender, message, created_at) VALUES ('bot', ?, ?)",
+                (ASSISTANT_WELCOME_TEXT, now_str)
+            )
+            conn.commit()
+            conn.close()
+            render_current_view()
+            try:
+                refresh_assistant_modal_messages()
+            except Exception:
+                pass
+            notify("Sohbet geçmişi temizlendi! 🤖", GOLD)
+            page.update()
+        except Exception:
+            pass
+
+    def _tr_lower(s: str) -> str:
+        return (s or "").replace("İ", "i").replace("I", "ı").replace("Ğ", "ğ").replace("Ü", "ü").replace("Ş", "ş").replace("Ö", "ö").replace("Ç", "ç").lower().strip()
+
+    def _extract_amount_from_command(text_raw: str, remove_day_number: int = None):
+        """Doğal dil cümlesindeki para veya miktar değerini (Örn: 25.000 TL, 1.200,50, 450, 5.5) güvenli şekilde çıkarır."""
+        import re
+        t = text_raw
+        if remove_day_number is not None:
+            t = re.sub(rf"(?:ayın|ayin|günü|gunu|her\s+ayın)\s*{remove_day_number}\s*['’]?[a-zğıöşü]*", " ", t, flags=re.IGNORECASE)
+
+        # Önce yanında TL / ₺ / lira veya birim (gram, adet, lot, pay) olan sayıyı yakala
+        m_curr = re.search(
+            r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası|gram|gr|adet|lot|pay|coin|dolar|usd|euro|eur)\b",
+            t,
+            flags=re.IGNORECASE
+        )
+        raw_num = m_curr.group(1) if m_curr else None
+        if not raw_num:
+            all_nums = re.findall(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?", t)
+            if all_nums:
+                raw_num = all_nums[-1]
+        if not raw_num:
+            return None
+        try:
+            # Eğer "25.000" gibi binlik nokta içeriyorsa parse_turkish_amount ile, "5.5" gibi ondalık ise float ile çöz
+            if "." in raw_num and "," not in raw_num:
+                parts = raw_num.split(".")
+                if len(parts) == 2 and len(parts[1]) != 3:
+                    return abs(float(raw_num))
+            return parse_turkish_amount(raw_num)
+        except Exception:
+            return None
+
+    def process_assistant_nlp_command(user_text: str) -> str:
+        """
+        Çevrimdışı Doğal Dil Komut Ayrıştırıcı (Offline NLP / Intent Engine).
+        İnternet veya harici API gerektirmeden Türkçe doğal cümleleri analiz eder,
+        SQLite işlemlerini gerçekleştirir ve gizlilik moduna duyarlı özet mesajı döndürür.
+        """
+        import re
+        raw = (user_text or "").strip()
+        if not raw:
+            return "Lütfen bir komut yazın. Örneğin: *'Bugün markete 450 TL harcadım'* veya *'Bugün ne kadar harcayabilirim?'*"
+
+        low = _tr_lower(raw)
+        today_dt = get_active_date()
+        today_str = today_dt.strftime("%Y-%m-%d")
+
+        try:
+            # ----------------------------------------------------
+            # INTENT 1: GİZLİLİK MODU (AÇ / KAPAT / MASKELE)
+            # ----------------------------------------------------
+            if any(k in low for k in ["gizlilik", "bakiyeleri gizle", "tutarları gizle", "bakiyeyi gizle", "maskele", "bakiyeleri göster", "tutarları göster", "gizliliği"]):
+                if any(k in low for k in ["kapat", "açık", "göster", "devre dışı", "iptal", "kaldır"]) and "gizlilik modunu aç" not in low:
+                    set_privacy_state(False)
+                    metrics = calculate_coach_metrics()
+                    return (
+                        f"👁️ **Gizlilik Modu Kapatıldı!**\n"
+                        f"Tüm bakiye, varlık ve işlem tutarları artık görünür durumda.\n"
+                        f"• Güncel Nakit & Banka Bakiyesi: **{format_tl(metrics['liquid_assets'])}**\n"
+                        f"• Günlük Güvenli Harcama Limiti: **{format_tl(metrics['daily_safe_limit'])}**"
+                    )
+                elif any(k in low for k in ["aç", "gizle", "aktif", "maskele"]):
+                    set_privacy_state(True)
+                    return (
+                        "🔒 **Gizlilik Modu Aktif Edildi!**\n"
+                        "Tüm bakiye, varlık, yatırım ve sohbet içi işlem tutarları yıldız (**`**** ₺`**) ile maskelendi.\n"
+                        "Tekrar görünür yapmak için *'Gizlilik modunu kapat'* veya *'Bakiyeleri göster'* yazabilirsin."
+                    )
+                else:
+                    new_m = not PRIVACY_STATE.get("masked", False)
+                    set_privacy_state(new_m)
+                    return (
+                        "🔒 **Gizlilik Modu Aktif Edildi!** Tüm tutarlar **`****`** olarak gizlendi."
+                        if new_m else
+                        "👁️ **Gizlilik Modu Kapatıldı!** Tüm tutarlar tekrar görünür."
+                    )
+
+            # ----------------------------------------------------
+            # INTENT 2: ABONELİK YÖNETİMİ (Örn: "Her ayın 15'inde 200 TL Spotify aboneliği ekle")
+            # ----------------------------------------------------
+            if any(k in low for k in ["abonelik", "aboneliği", "aboneligi", "her ayın", "her ayin"]):
+                if any(q in low for q in ["ne kadar", "kaç", "listele", "neler", "toplam"]) and not any(a in low for a in ["ekle", "yaz", "kaydet", "oluştur"]):
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute("SELECT name, amount, billing_day FROM subscriptions ORDER BY billing_day ASC")
+                    subs = cur.fetchall()
+                    conn.close()
+                    if not subs:
+                        return "📅 Henüz kayıtlı bir aboneliğin bulunmuyor. Eklemek için: *\"Her ayın 15'inde 200 TL Spotify aboneliği ekle\"* yazabilirsin."
+                    tot_s = sum(float(s["amount"] or 0.0) for s in subs)
+                    lines = [f"• **{s['name']}**: {format_tl(s['amount'])} *(Her ayın {s['billing_day']}'i)*" for s in subs]
+                    return f"📅 **Kayıtlı Otomatik Aboneliklerin ({len(subs)} Adet):**\n" + "\n".join(lines) + f"\n\n💳 Aylık Toplam Abonelik Yükü: **{format_tl(tot_s)}**"
+
+                # Gün numarasını yakala (Örn: "ayın 15'inde", "15'inde", "günü 15")
+                day_match = re.search(r"(?:ayın|ayin|günü|gunu)\s*(\d{1,2})\b|(\d{1,2})\s*['’]?(?:inde|ında|unde|ünde|de|da|te|ta)\b", low)
+                billing_day = today_dt.day
+                if day_match:
+                    d_str = day_match.group(1) or day_match.group(2)
+                    billing_day = max(1, min(31, int(d_str)))
+
+                amt = _extract_amount_from_command(raw, remove_day_number=billing_day)
+                if not amt or amt <= 0:
+                    return "⚠️ Abonelik tutarını anlayamadım. Örnek: *\"Her ayın 15'inde 200 TL Spotify aboneliği ekle\"*"
+
+                # Abonelik adını temizleyerek çıkar
+                cleaned = raw
+                cleaned = re.sub(r"(?:her\s*)?(?:ayın|ayin|günü|gunu)?\s*\d{1,2}\s*['’]?(?:inde|ında|unde|ünde|de|da|te|ta)?", " ", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası)?", " ", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\b(?:her|ay|ayın|ayin|aylık|aylik|abonelik|aboneliği|aboneligi|fatura|faturası|ekle|yaz|kaydet|tanımla|olustur|oluştur|tl|lira)\b", " ", cleaned, flags=re.IGNORECASE)
+                sub_name = " ".join(cleaned.split()).strip().title()
+                if not sub_name:
+                    sub_name = "Düzenli Abonelik"
+
+                sub_cat = guess_category_from_text(sub_name)
+                if sub_cat == "Diğer":
+                    sub_cat = "Faturalar & Abonelik"
+
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute("SELECT id, name FROM accounts ORDER BY CASE WHEN type IN ('Banka', 'Nakit') THEN 0 ELSE 1 END, id ASC LIMIT 1")
+                acc_row = cur.fetchone()
+                acc_id = acc_row["id"] if acc_row else None
+                acc_name = acc_row["name"] if acc_row else "Varsayılan Hesap"
+                cur.execute(
+                    "INSERT INTO subscriptions (name, amount, billing_day, category, account_id, last_paid_month) VALUES (?, ?, ?, ?, ?, '')",
+                    (sub_name, amt, billing_day, sub_cat, acc_id)
+                )
+                conn.commit()
+                conn.close()
+
+                # Eğer ödeme günü bugün veya geçmişse otomatik ödemeyi hemen tetikle
+                auto_paid = process_due_subscriptions(silent=True)
+                metrics = calculate_coach_metrics()
+                paid_note = f"\n⚡ Ödeme günü geldiği için bu ayki tutar **{acc_name}** hesabından otomatik düşüldü!" if auto_paid else f"\n📅 Her ayın **{billing_day}. günü** **{acc_name}** hesabından otomatik düşülecek."
+                return (
+                    f"✅ **Yeni Abonelik Eklendi!**\n"
+                    f"• Abonelik: **{sub_name}** ({sub_cat})\n"
+                    f"• Aylık Tutar: **{format_tl(amt)}** (Her ayın {billing_day}'i)"
+                    f"{paid_note}\n"
+                    f"• Güncel Nakit Bakiye: **{format_tl(metrics['liquid_assets'])}**\n"
+                    f"• Güncel Günlük Harcama Limiti: **{format_tl(metrics['daily_safe_limit'])}**"
+                )
+
+            # ----------------------------------------------------
+            # INTENT 3: YATIRIM HAVUZU AKTARIMI (Örn: "Ana hesaptan yatırıma 3.000 TL aktar")
+            # ----------------------------------------------------
+            if any(k in low for k in ["yatırıma", "yatirima", "yatırım havuzu", "yatirim havuzu", "havuza"]) and any(v in low for v in ["aktar", "ayır", "ayir", "gönder", "çek", "cek", "iade", "ekle"]):
+                amt = _extract_amount_from_command(raw)
+                if not amt or amt <= 0:
+                    return "⚠️ Yatırım havuzuna aktarılacak tutarı anlayamadım. Örnek: *\"Ana hesaptan yatırıma 3.000 TL aktar\"*"
+
+                is_withdraw = any(w in low for w in ["havuzdan", "yatırımdan nakde", "geri çek", "nakde çek", "iade"])
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute("SELECT id, name, balance FROM accounts WHERE type IN ('Banka', 'Nakit') ORDER BY balance DESC, id ASC")
+                liq_accs = cur.fetchall()
+                if not liq_accs:
+                    conn.close()
+                    return "⚠️ İşlem yapılacak Nakit veya Banka hesabı bulunamadı! Önce bir nakit/banka hesabı eklemelisin."
+
+                # Cümlede banka/hesap adı geçiyorsa onu seç, yoksa en yüksek bakiyeli nakit/banka hesabını seç
+                target_acc = liq_accs[0]
+                for a in liq_accs:
+                    if _tr_lower(a["name"]) in low:
+                        target_acc = a
+                        break
+
+                current_pool = get_investment_pool_balance()
+                if not is_withdraw:
+                    if amt > float(target_acc["balance"] or 0.0):
+                        conn.close()
+                        return f"⚠️ **Yetersiz Bakiye!** '{target_acc['name']}' hesabında **{format_tl(target_acc['balance'])}** bulunuyor (Aktarılmak istenen: {format_tl(amt)})."
+                    cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, target_acc["id"]))
+                    new_pool = current_pool + amt
+                    cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', ?)", (str(new_pool),))
+                    cur.execute("""
+                        INSERT INTO transactions (
+                            account_id, title, amount, category, date, type,
+                            total_installments, installment_index, is_shared, my_share, receivable_amount
+                        ) VALUES (?, ?, ?, 'Yatırım Havuzu Aktarımı', ?, 'Gider', 1, 1, 0, ?, 0.0)
+                    """, (target_acc["id"], f"💼 Yatırım Havuzuna Aktarım ({target_acc['name']})", amt, today_str, amt))
+                    conn.commit()
+                    conn.close()
+                    metrics = calculate_coach_metrics()
+                    return (
+                        f"💼 **Yatırım Havuzuna Aktarım Tamamlandı!**\n"
+                        f"• **{target_acc['name']}** hesabından **{format_tl(amt)}** düşülerek yatırım havuzuna ayrıldı.\n"
+                        f"• Yeni Yatırım Havuzu Bakiyesi: **{format_tl(new_pool)}**\n"
+                        f"• Kalan Toplam Nakit & Banka Bakiyesi: **{format_tl(metrics['liquid_assets'])}**\n"
+                        f"• Yeni Günlük Harcama Limiti: **{format_tl(metrics['daily_safe_limit'])}**"
+                    )
+                else:
+                    if amt > current_pool:
+                        conn.close()
+                        return f"⚠️ Yatırım havuzunda yalnızca **{format_tl(current_pool)}** bulunuyor!"
+                    cur.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amt, target_acc["id"]))
+                    new_pool = max(0.0, current_pool - amt)
+                    cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('investment_pool_balance', ?)", (str(new_pool),))
+                    cur.execute("""
+                        INSERT INTO transactions (
+                            account_id, title, amount, category, date, type,
+                            total_installments, installment_index, is_shared, my_share, receivable_amount
+                        ) VALUES (?, ?, ?, 'Yatırım Havuzu Aktarımı', ?, 'Gelir', 1, 1, 0, ?, 0.0)
+                    """, (target_acc["id"], f"💼 Yatırım Havuzundan İade ({target_acc['name']})", amt, today_str, amt))
+                    conn.commit()
+                    conn.close()
+                    metrics = calculate_coach_metrics()
+                    return (
+                        f"💰 **Yatırım Havuzundan Nakde Aktarıldı!**\n"
+                        f"• Yatırım havuzundan **{format_tl(amt)}** çekilerek **{target_acc['name']}** hesabına eklendi.\n"
+                        f"• Kalan Yatırım Havuzu: **{format_tl(new_pool)}**\n"
+                        f"• Güncel Nakit & Banka Bakiyesi: **{format_tl(metrics['liquid_assets'])}**"
+                    )
+
+            # ----------------------------------------------------
+            # INTENT 4: PORTFÖY / VARLIK EKLEME (Örn: "Portföyüme 5 gram altın ekle", "2 adet THYAO hissesi ekle")
+            # ----------------------------------------------------
+            is_asset_cmd = (
+                any(k in low for k in ["portföy", "portfoy", "gram altın", "gram altin", "gram gümüş", "gram gumus", "hisse", "hissesi", "fonu", "eurobond", "kripto", "bitcoin", "btc", "eth", "lot"])
+                and any(v in low for v in ["ekle", "yaz", "aldım", "aldim", "kaydet"])
+                and not any(c in low for c in ["tl", "₺", "lira"])
+            ) or ("portföy" in low and any(v in low for v in ["ekle", "yaz", "kaydet"]))
+
+            if is_asset_cmd:
+                qty = _extract_amount_from_command(raw)
+                if not qty or qty <= 0:
+                    return "⚠️ Eklenecek varlık miktarını/adetini anlayamadım. Örnek: *\"Portföyüme 5 gram altın ekle\"* veya *\"2 adet THYAO hissesi ekle\"*"
+
+                # Kategori ve birim belirle
+                cat_val = "Diğer Yatırım"
+                unit_val = "Adet"
+                if any(k in low for k in ["altın", "altin", "gümüş", "gumus", "maden", "çeyrek", "ons"]):
+                    cat_val = "Değerli Maden (Altın/Gümüş)"
+                    unit_val = "Gram" if "gram" in low or "gr" in low else "Adet"
+                elif any(k in low for k in ["hisse", "hissesi", "lot", "bist"]):
+                    cat_val = "Hisse Senedi"
+                    unit_val = "Lot" if "lot" in low else "Adet"
+                elif any(k in low for k in ["fon", "fonu", "tefas", "bes"]):
+                    cat_val = "Yatırım Fonu"
+                    unit_val = "Pay" if "pay" in low else "Adet"
+                elif any(k in low for k in ["kripto", "bitcoin", "btc", "eth", "coin", "usdt", "solana"]):
+                    cat_val = "Kripto Varlık"
+                    unit_val = "Adet"
+                elif any(k in low for k in ["döviz", "doviz", "dolar", "euro", "usd", "eur", "eurobond"]):
+                    cat_val = "Döviz / Eurobond"
+                    unit_val = "Adet"
+                elif any(k in low for k in ["ev", "daire", "arsa", "gayrimenkul", "dükkan"]):
+                    cat_val = "Gayrimenkul / Arsa"
+                    unit_val = "Adet"
+
+                # Varlık adını temizle
+                cleaned_asset = raw
+                cleaned_asset = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)", " ", cleaned_asset)
+                cleaned_asset = re.sub(
+                    r"\b(?:portföyüme|portfoyume|portföye|portfoye|portföy|portfoy|yatırım|yatirim|varlık|varlik|adet|lot|gram|gr|pay|birim|ekle|yaz|kaydet|aldım|aldim|hissesi|hisse)\b",
+                    " ",
+                    cleaned_asset,
+                    flags=re.IGNORECASE
+                )
+                asset_base = " ".join(cleaned_asset.split()).strip()
+                if "altın" in low or "altin" in low:
+                    asset_name = "Gram Altın" if unit_val == "Gram" else (asset_base.title() or "Altın")
+                elif "gümüş" in low or "gumus" in low:
+                    asset_name = "Gram Gümüş" if unit_val == "Gram" else (asset_base.title() or "Gümüş")
+                elif cat_val == "Hisse Senedi":
+                    # Büyük harfli hisse kodu varsa koru (Örn: THYAO)
+                    ticker_m = re.search(r"\b([A-ZİĞÜŞÖÇ]{3,6})\b", raw)
+                    if ticker_m and ticker_m.group(1).upper() not in ("ADET", "GRAM", "EKLE", "HİSSE", "HISSE", "PORTFÖY"):
+                        asset_name = f"{ticker_m.group(1).upper()} Hisse"
+                    else:
+                        asset_name = f"{asset_base.upper()} Hisse" if asset_base else "Hisse Senedi"
+                else:
+                    asset_name = asset_base.title() if asset_base else cat_val
+
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute("SELECT id, quantity, unit FROM custom_investments WHERE LOWER(name) = LOWER(?)", (asset_name,))
+                existing = cur.fetchone()
+                if existing:
+                    new_total_q = float(existing["quantity"] or 0.0) + qty
+                    u_final = existing["unit"] or unit_val
+                    cur.execute(
+                        "UPDATE custom_investments SET quantity = ?, updated_at = ? WHERE id = ?",
+                        (new_total_q, today_str, existing["id"])
+                    )
+                    total_note = f"Güncel Toplam **{asset_name}**: **{format_asset_quantity(new_total_q, u_final)}**"
+                else:
+                    u_final = unit_val
+                    cur.execute(
+                        "INSERT INTO custom_investments (name, category, quantity, unit, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (asset_name, cat_val, qty, u_final, today_str)
+                    )
+                    total_note = f"Portföydeki **{asset_name}**: **{format_asset_quantity(qty, u_final)}**"
+
+                # Eğer Gram Altın veya Gram Gümüş ise eski precious_metals tablosunu da senkron tut
+                if asset_name == "Gram Altın":
+                    cur.execute("UPDATE precious_metals SET grams = grams + ?, updated_at = ? WHERE metal_type = 'Altın'", (qty, today_str))
+                elif asset_name == "Gram Gümüş":
+                    cur.execute("UPDATE precious_metals SET grams = grams + ?, updated_at = ? WHERE metal_type = 'Gümüş'", (qty, today_str))
+
+                conn.commit()
+                conn.close()
+                return (
+                    f"📈 **Yatırım Portföyüne Varlık Eklendi!**\n"
+                    f"• Varlık: **{asset_name}** (*{cat_val}*)\n"
+                    f"• Eklenen Miktar: **+{format_asset_quantity(qty, u_final)}**\n"
+                    f"• {total_note}"
+                )
+
+            # ----------------------------------------------------
+            # INTENT 4B: BİRİKİM HEDEFLERİ (SEKME 4 - HEDEFE PARA EKLEME, YENİ HEDEF OLUŞTURMA & HEDEF SORGULAMA)
+            # (Örn: "50.000 TL Tatil birikim hedefi ekle", "Tatil hedefine 2.500 TL ekle", "Laptop birikimine 3.000 TL yatır", "Birikim hedeflerim ne durumda?")
+            # ----------------------------------------------------
+            conn_g = get_db()
+            cur_g = conn_g.cursor()
+            cur_g.execute("SELECT id, title, target_amount, current_amount FROM savings_goals ORDER BY id DESC")
+            all_goals = cur_g.fetchall()
+            conn_g.close()
+
+            matched_existing_goal = None
+            for g_row in all_goals:
+                g_title_low = _tr_lower(g_row["title"])
+                g_tokens = [w for w in g_title_low.split() if len(w) >= 3 and w not in ("fonu", "hedefi", "için", "icin", "yeni")]
+                if (g_title_low and g_title_low in low) or (g_tokens and any(tok in low for tok in g_tokens)):
+                    matched_existing_goal = g_row
+                    break
+
+            has_goal_kw = any(k in low for k in [
+                "birikim", "birikime", "birikimine", "birikimim", "birikimlerim",
+                "hedef", "hedefi", "hedefine", "hedefime", "hedeflerim", "kumbara", "kumbaraya"
+            ])
+
+            if has_goal_kw or (matched_existing_goal is not None and any(v in low for v in ["ekle", "yatır", "yatir", "aktar", "ayır", "ayir", "koy", "biriktir"])):
+                # 1) Birikim Hedeflerini Sorgulama / Listeleme
+                if any(q in low for q in ["ne kadar", "ne durumda", "listele", "neler", "göster", "durumu", "kaç", "kac", "özet", "ozet"]) and not any(a in low for a in ["ekle", "oluştur", "olustur", "yatır", "yatir", "aktar", "aç", "ac", "kur", "tanımla"]):
+                    if not all_goals:
+                        return "🎯 Henüz kayıtlı bir birikim hedefin yok. Oluşturmak için: *\"50.000 TL Tatil birikim hedefi ekle\"* yazabilirsin."
+                    g_lines = []
+                    for g in all_goals:
+                        pct = int(min(100, (float(g["current_amount"] or 0.0) / float(g["target_amount"] or 1.0)) * 100)) if (g["target_amount"] or 0) > 0 else 0
+                        rem_g = max(0.0, float(g["target_amount"] or 0.0) - float(g["current_amount"] or 0.0))
+                        g_lines.append(
+                            f"• **{g['title']}**: Biriken **{format_tl(g['current_amount'])}** / Hedef **{format_tl(g['target_amount'])}** *(%{pct} • Kalan: {format_tl(rem_g)})*"
+                        )
+                    return f"🎯 **Birikim Hedeflerin ({len(all_goals)} Adet):**\n" + "\n".join(g_lines)
+
+                amt = _extract_amount_from_command(raw)
+                if not amt or amt <= 0:
+                    return (
+                        "⚠️ Birikim işlemi için tutarı anlayamadım. Şöyle yazabilirsin:\n"
+                        "• Yeni hedef açmak için: *\"50.000 TL Tatil birikim hedefi ekle\"*\n"
+                        "• Mevcut hedefe para eklemek için: *\"Tatil hedefine 2.500 TL ekle\"*"
+                    )
+
+                # 2) Yeni Birikim Hedefi Oluşturma mı yoksa Mevcut Hedefe Para Ekleme mi?
+                is_create_new_goal = (
+                    any(k in low for k in ["hedefi ekle", "hedef ekle", "hedefi oluştur", "hedef oluştur", "hedefi aç", "hedef aç", "hedef kur", "yeni hedef", "birikim hedefi"])
+                    and not any(k in low for k in ["hedefine", "hedefime", "birikimine"])
+                )
+
+                if matched_existing_goal is not None and not is_create_new_goal:
+                    target_goal = matched_existing_goal
+                    is_deposit_to_goal = True
+                elif not is_create_new_goal and any(k in low for k in ["hedefine", "hedefime", "birikimine", "birikime", "kumbaraya"]) and all_goals:
+                    target_goal = matched_existing_goal or all_goals[0]
+                    is_deposit_to_goal = True
+                else:
+                    is_deposit_to_goal = False
+                    target_goal = None
+
+                if is_deposit_to_goal and target_goal is not None:
+                    conn = get_db()
+                    cur = conn.cursor()
+                    new_curr = float(target_goal["current_amount"] or 0.0) + amt
+                    t_amt = float(target_goal["target_amount"] or 0.0)
+                    cur.execute("UPDATE savings_goals SET current_amount = ? WHERE id = ?", (new_curr, target_goal["id"]))
+
+                    # Eğer kullanıcı "ana hesaptan / bakiyeden / bankadan düşerek" dediyse nakit hesaptan da düş
+                    deducted_note = ""
+                    if any(d in low for d in ["hesaptan", "bakiyeden", "bankadan", "nakitten", "cüzdandan"]):
+                        cur.execute("SELECT id, name, balance FROM accounts WHERE type IN ('Banka', 'Nakit') ORDER BY balance DESC LIMIT 1")
+                        src_a = cur.fetchone()
+                        if src_a and float(src_a["balance"] or 0.0) >= amt:
+                            cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, src_a["id"]))
+                            cur.execute("""
+                                INSERT INTO transactions (
+                                    account_id, title, amount, category, date, type,
+                                    total_installments, installment_index, is_shared, my_share, receivable_amount
+                                ) VALUES (?, ?, ?, 'Birikim Hedefi Aktarımı', ?, 'Gider', 1, 1, 0, ?, 0.0)
+                            """, (src_a["id"], f"🎯 Birikim Hedefi: {target_goal['title']}", amt, today_str, amt))
+                            deducted_note = f"\n• **{src_a['name']}** hesabından **{format_tl(amt)}** düşüldü."
+
+                    conn.commit()
+                    conn.close()
+                    pct = int(min(100, (new_curr / t_amt) * 100)) if t_amt > 0 else 100
+                    rem_goal = max(0.0, t_amt - new_curr)
+                    done_msg = "\n🎉 **TEBRİKLER! Bu birikim hedefine %100 ulaştın!**" if new_curr >= t_amt else f"\n• Hedefe Kalan: **{format_tl(rem_goal)}**"
+                    return (
+                        f"🎯 **Birikim Hedefine Para Eklendi!** (*Birikim Sekmesi Güncellendi*)\n"
+                        f"• Hedef: **{target_goal['title']}**\n"
+                        f"• Eklenen Tutar: **+{format_tl(amt)}**\n"
+                        f"• Güncel Birikim Durumu: **{format_tl(new_curr)} / {format_tl(t_amt)}** (**%{pct}**)"
+                        f"{deducted_note}{done_msg}"
+                    )
+                else:
+                    # Yeni birikim hedefi oluştur
+                    cleaned_g = raw
+                    cleaned_g = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası)?", " ", cleaned_g, flags=re.IGNORECASE)
+                    cleaned_g = re.sub(
+                        r"\b(?:yeni|birikim|birikimi|birikime|hedef|hedefi|hedefine|için|icin|tutarında|tutarinda|değerinde|tl|lira|ekle|oluştur|olustur|aç|ac|kur|tanımla|tanimla|kaydet|yaz)\b",
+                        " ",
+                        cleaned_g,
+                        flags=re.IGNORECASE
+                    )
+                    g_title = " ".join(cleaned_g.split()).strip(" '-’\".,").title()
+                    if not g_title:
+                        g_title = "Yeni Birikim Hedefi"
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute(
+                        "INSERT INTO savings_goals (title, target_amount, current_amount) VALUES (?, ?, 0.0)",
+                        (g_title, amt)
+                    )
+                    conn.commit()
+                    conn.close()
+                    return (
+                        f"🚀 **Yeni Birikim Hedefi Oluşturuldu!** (*Birikim Sekmesine Eklendi*)\n"
+                        f"• Hedef Başlığı: **{g_title}**\n"
+                        f"• Hedeflenen Tutar: **{format_tl(amt)}**\n"
+                        f"• Başlangıç Birikimi: **{format_tl(0.0)}** (%0)\n"
+                        f"💡 *Bu hedefe para eklemek için: \"{g_title} hedefine 1.000 TL ekle\" yazabilirsin.*"
+                    )
+
+            # ----------------------------------------------------
+            # INTENT 4C: ORTAK HARCAMA BÖLÜŞÜMÜ & ALACAK / VERECEK (SEKME 3 - RECEIVABLES)
+            # (Örn: "Ahmet ile 1.200 TL ortak yemek harcadık", "3 kişi 1.500 TL yemek bölüştük",
+            #  "Burak'tan 500 TL alacak ekle", "Ahmet borcunu ödedi / alacağı tahsil ettim", "Alacaklarım ne kadar?")
+            # ----------------------------------------------------
+            has_split_kw = any(k in low for k in [
+                "ortak", "bölüş", "bolus", "bölüştük", "bolustuk", "bölüşüm", "bolusum",
+                "alacak", "alacağım", "alacagim", "alacaklarım", "alacaklarim",
+                "paylaştık", "paylastik", "alman usulü", "alman usulu",
+                "tahsil ettim", "borcunu ödedi", "borcunu odedi", "payını ödedi", "payini odedi"
+            ]) or bool(re.search(r"\b\d+\s*kişi\b", low))
+
+            if has_split_kw:
+                # 1) Alacakları Sorgulama / Listeleme
+                if any(q in low for q in ["ne kadar", "listele", "neler", "kimde", "toplam", "göster", "durum"]) and not any(a in low for a in ["ekle", "yaz", "harcadık", "harcadik", "harcadım", "bölüştük", "ödedi", "tahsil"]):
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute("SELECT id, title, person_name, amount, is_collected, date FROM receivables ORDER BY is_collected ASC, id DESC")
+                    recs = cur.fetchall()
+                    conn.close()
+                    pending = [r for r in recs if not r["is_collected"]]
+                    if not pending:
+                        return "🤝 Şu anda bekleyen (tahsil edilmemiş) bir ortak harcama alacağın bulunmuyor."
+                    tot_rec = sum(float(r["amount"] or 0.0) for r in pending)
+                    r_lines = [f"• **{r['person_name']}** (*{r['title']}*): **{format_tl(r['amount'])}** ({r['date']})" for r in pending]
+                    return (
+                        f"🤝 **Bekleyen Ortak Harcama & Alacakların ({len(pending)} Kayıt):**\n"
+                        + "\n".join(r_lines)
+                        + f"\n\n💰 **Bekleyen Toplam Alacağın:** **{format_tl(tot_rec)}**"
+                    )
+
+                # 2) Alacak Tahsil Etme (Örn: "Ahmet borcunu ödedi", "Burak alacağını tahsil ettim")
+                if any(c in low for c in ["tahsil et", "borcunu ödedi", "borcunu odedi", "payını ödedi", "payini odedi", "alacağı tahsil", "ödedi"]):
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute("SELECT id, title, person_name, amount FROM receivables WHERE is_collected = 0 ORDER BY id DESC")
+                    pending = cur.fetchall()
+                    if not pending:
+                        conn.close()
+                        return "🤝 Tahsil edilecek bekleyen bir alacak kaydı bulunmuyor."
+                    chosen_rec = pending[0]
+                    for r in pending:
+                        p_tokens = [w for w in _tr_lower(r["person_name"]).split() if len(w) >= 3]
+                        t_tokens = [w for w in _tr_lower(r["title"]).split() if len(w) >= 3]
+                        if any(tok in low for tok in p_tokens + t_tokens):
+                            chosen_rec = r
+                            break
+                    cur.execute("UPDATE receivables SET is_collected = 1 WHERE id = ?", (chosen_rec["id"],))
+                    conn.commit()
+                    conn.close()
+                    return (
+                        f"✅ **Alacak Tahsil Edildi Olarak İşaretlendi!** (*Bölüşüm Sekmesi Güncellendi*)\n"
+                        f"• Kişi: **{chosen_rec['person_name']}**\n"
+                        f"• Açıklama: **{chosen_rec['title']}**\n"
+                        f"• Tahsil Edilen Tutar: **{format_tl(chosen_rec['amount'])}**"
+                    )
+
+                # 3) Doğrudan Alacak Kaydı Ekleme veya Ortak Harcama Bölüşümü Ekleme
+                # Kişi sayısını kontrol et (Örn: "3 kişi", "4 kişiyle") -> amount çıkarırken kişi sayısıyla karışmasın
+                person_cnt_m = re.search(r"\b(\d{1,2})\s*kişi", low)
+                persons_count = max(2, int(person_cnt_m.group(1))) if person_cnt_m else 2
+                raw_wo_persons = re.sub(r"\b\d{1,2}\s*kişi\w*\b", " ", raw, flags=re.IGNORECASE)
+                amt = _extract_amount_from_command(raw_wo_persons)
+                if not amt or amt <= 0:
+                    return (
+                        "⚠️ Ortak harcama veya alacak tutarını anlayamadım. Örnekler:\n"
+                        "• *\"Ahmet ile 1.200 TL ortak yemek harcadık\"*\n"
+                        "• *\"3 kişi 1.500 TL restoran hesabı bölüştük\"*\n"
+                        "• *\"Burak'tan 500 TL alacak ekle\"*"
+                    )
+
+                # Kişi adını cümleden yakala (Örn: "Ahmet ile", "Burak'tan", "Mehmet ve Ali ile")
+                person_name = "Arkadaşlar"
+                p_m1 = re.search(r"([A-ZÇĞİÖŞÜa-zçğıöşü]+(?:\s+(?:ve|&)\s+[A-ZÇĞİÖŞÜa-zçğıöşü]+)?)\s+ile\b", raw)
+                p_m2 = re.search(r"([A-ZÇĞİÖŞÜa-zçğıöşü]+)\s*['’]?(?:tan|ten|dan|den)\b", raw)
+                stop_names = {"bugün", "bugun", "dün", "dun", "ortak", "kart", "nakit", "hesap", "banka", "yemek", "market", "restoran", "fatura", "kira"}
+                if p_m1 and _tr_lower(p_m1.group(1).split()[0]) not in stop_names:
+                    person_name = p_m1.group(1).strip().title()
+                    if " ve " in _tr_lower(person_name) or "&" in person_name:
+                        persons_count = max(persons_count, 3)
+                elif p_m2 and _tr_lower(p_m2.group(1)) not in stop_names:
+                    person_name = p_m2.group(1).strip().title()
+                elif person_cnt_m:
+                    person_name = f"Arkadaşlar ({persons_count - 1} Kişi)"
+
+                # Açıklama / Başlık çıkar
+                cleaned_sh = raw_wo_persons
+                cleaned_sh = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası)?", " ", cleaned_sh, flags=re.IGNORECASE)
+                cleaned_sh = re.sub(
+                    r"\b(?:bugün|bugun|dün|dun|ile|ortak|bölüşüm|bolusum|bölüştük|bolustuk|bölüş|bolus|paylaştık|paylastik|harcadık|harcadik|harcadım|harcadim|harcama|gider|ödedik|odedik|ödedim|alacak|alacağı|alacagi|ekle|yaz|kaydet|tl|lira)\b",
+                    " ",
+                    cleaned_sh,
+                    flags=re.IGNORECASE
+                )
+                for p_tok in person_name.replace("&", " ").split():
+                    if len(p_tok) >= 2:
+                        cleaned_sh = re.sub(rf"\b{re.escape(p_tok)}\w*\b", " ", cleaned_sh, flags=re.IGNORECASE)
+                sh_title = " ".join(cleaned_sh.split()).strip(" '-’\".,").title()
+
+                is_direct_receivable_only = (
+                    any(k in low for k in ["alacak ekle", "alacak yaz", "alacağım var", "alacagim var", "borç verdim", "borc verdim"])
+                    and not any(k in low for k in ["ortak", "bölüş", "bolus", "paylaştık"])
+                )
+
+                conn = get_db()
+                cur = conn.cursor()
+                if is_direct_receivable_only:
+                    if not sh_title:
+                        sh_title = f"{person_name} Alacak Kaydı"
+                    cur.execute(
+                        "INSERT INTO receivables (title, person_name, amount, is_collected, date) VALUES (?, ?, ?, 0, ?)",
+                        (sh_title, person_name, amt, today_str)
+                    )
+                    conn.commit()
+                    cur.execute("SELECT SUM(amount) FROM receivables WHERE is_collected = 0")
+                    tot_rec = cur.fetchone()[0] or 0.0
+                    conn.close()
+                    return (
+                        f"🤝 **Bölüşüm / Alacak Sekmesine Yeni Kayıt Eklendi!**\n"
+                        f"• Kişi: **{person_name}**\n"
+                        f"• Açıklama: **{sh_title}**\n"
+                        f"• Alacak Tutarı: **{format_tl(amt)}**\n"
+                        f"• Bekleyen Toplam Alacağın: **{format_tl(tot_rec)}**"
+                    )
+                else:
+                    # Ortak Harcama: Hem hesaptan/karttan harcamayı düş hem de karşı tarafın payını Bölüşüm (receivables) sekmesine alacak olarak yaz!
+                    sh_cat = guess_category_from_text(sh_title or raw)
+                    if not sh_title:
+                        sh_title = f"Ortak {sh_cat} Harcaması"
+                    my_share = round(amt / persons_count, 2)
+                    receivable_amt = round(amt - my_share, 2)
+
+                    cur.execute("SELECT id, name, type, balance FROM accounts WHERE type IN ('Banka', 'Nakit') ORDER BY CASE WHEN type='Banka' THEN 0 ELSE 1 END, id ASC")
+                    liq_accs = cur.fetchall()
+                    if not liq_accs:
+                        cur.execute(
+                            "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, cutoff_day, due_day, color, icon) VALUES ('Cüzdan (Nakit)', 'Nakit', 0.0, 0.0, 0.0, 0.0, 1, 10, '#10B981', 'payments')"
+                        )
+                        conn.commit()
+                        cur.execute("SELECT id, name, type, balance FROM accounts WHERE type IN ('Nakit', 'Banka') ORDER BY id ASC")
+                        liq_accs = cur.fetchall()
+                    chosen_acc = liq_accs[0]
+                    for a in liq_accs:
+                        if _tr_lower(a["name"]) in low:
+                            chosen_acc = a
+                            break
+
+                    cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, chosen_acc["id"]))
+                    cur.execute("""
+                        INSERT INTO transactions (
+                            account_id, title, amount, category, date, type,
+                            total_installments, installment_index, is_shared, shared_person_count, my_share, receivable_amount
+                        ) VALUES (?, ?, ?, ?, ?, 'Gider', 1, 1, 1, ?, ?, ?)
+                    """, (chosen_acc["id"], sh_title, amt, sh_cat, today_str, persons_count, my_share, receivable_amt))
+                    cur.execute("""
+                        INSERT INTO receivables (title, person_name, amount, is_collected, date)
+                        VALUES (?, ?, ?, 0, ?)
+                    """, (f"{sh_title} (Pay)", person_name, receivable_amt, today_str))
+                    conn.commit()
+                    cur.execute("SELECT SUM(amount) FROM receivables WHERE is_collected = 0")
+                    tot_rec = cur.fetchone()[0] or 0.0
+                    conn.close()
+                    metrics = calculate_coach_metrics()
+                    return (
+                        f"🤝 **Ortak Harcama Bölüşüldü & Alacak Kaydedildi!** (*Bölüşüm ve İşlemler Sekmesine İşlendi*)\n"
+                        f"• Harcama: **{sh_title}** (*{sh_cat}*)\n"
+                        f"• Toplam Ödenen ({chosen_acc['name']}): **-{format_tl(amt)}** (*{persons_count} Kişi Bölüşüldü*)\n"
+                        f"• Senin Payın: **{format_tl(my_share)}**\n"
+                        f"• **{person_name}** Adına Yazılan Alacak: **+{format_tl(receivable_amt)}**\n"
+                        f"• Bekleyen Toplam Alacağın: **{format_tl(tot_rec)}**\n"
+                        f"• Güncel Nakit Bakiyen: **{format_tl(metrics['liquid_assets'])}**"
+                    )
+            is_query = (
+                any(q in low for q in ["ne kadar", "kaç tl", "kac tl", "kaç para", "nasıl", "durumum", "özet", "ozet", "harcayabilirim", "limitim", "bakiyem", "borcum", "portföyüm", "varlıklarım"])
+                and not any(act in low for act in ["harcadım", "harcadim", "harcama yaz", "gelir ekle", "gider ekle", "aktar", "aboneliği ekle", "hissesi ekle", "altın ekle"])
+            )
+            if is_query:
+                metrics = calculate_coach_metrics()
+                conn = get_db()
+                cur = conn.cursor()
+
+                # A) Kredi Kartı Borcu Sorgusu
+                if any(k in low for k in ["kart borcu", "kart borcum", "kredi kart", "ekstre borcu", "dönem borcu", "kart limit"]):
+                    cur.execute("SELECT name, total_limit, current_debt, period_debt, cutoff_day, due_day FROM accounts WHERE type = 'Kredi Kartı'")
+                    ccs = cur.fetchall()
+                    conn.close()
+                    if not ccs:
+                        return "💳 Henüz kayıtlı bir kredi kartın bulunmuyor."
+                    lines = []
+                    for c in ccs:
+                        avail = max(0.0, float(c["total_limit"] or 0.0) - float(c["current_debt"] or 0.0))
+                        d_left, _ = calculate_days_until_day(int(c["due_day"] or 25), today_dt)
+                        lines.append(
+                            f"• **{c['name']}**: Güncel Borç **{format_tl(c['current_debt'])}** | "
+                            f"Bu Ay Dönem Borcu **{format_tl(c['period_debt'])}** | "
+                            f"Kalan Limit **{format_tl(avail)}** *(Son Ödeme: Ayın {c['due_day']}'i - {d_left} gün kaldı)*"
+                        )
+                    return (
+                        f"💳 **Kredi Kartı Borç & Limit Özeti:**\n"
+                        + "\n".join(lines)
+                        + f"\n\n📌 Toplam Güncel Kart Borcu: **{format_tl(metrics['total_cc_debt'])}**\n"
+                        f"📌 Bu Ay Ödenecek Dönem Borcu: **{format_tl(metrics['total_cc_period_debt'])}**"
+                    )
+
+                # B) Günlük Harcama Limiti / Finans Koçu Sorgusu
+                if any(k in low for k in ["harcayabilirim", "günlük limit", "gunluk limit", "güvenli limit", "koç", "koc", "tavsiye"]):
+                    conn.close()
+                    zone = "🟢 Güvenli Bölge" if metrics["daily_safe_limit"] > 500 else ("🟡 Kontrollü Harca" if metrics["daily_safe_limit"] > 150 else "🔴 Kritik Limit")
+                    top_advice = metrics["advice"][0] if metrics["advice"] else "Bütçen dengeli görünüyor."
+                    return (
+                        f"🛡️ **Akıllı Finans Koçu • Günlük Harcama Limitin:**\n"
+                        f"• Bugün Güvenle Harcayabileceğin Limit: **{format_tl(metrics['daily_safe_limit'])} / gün** (*{zone}*)\n"
+                        f"• Ay Sonuna Kalan Süre: **{metrics['remaining_days']} Gün** ({metrics['month_name']})\n"
+                        f"• Net Güvenli Bütçe (Kart borcu ve abonelikler düşülmüş): **{format_tl(metrics['safe_budget'])}**\n"
+                        f"• Toplam Nakit & Banka Bakiyen: **{format_tl(metrics['liquid_assets'])}**\n\n"
+                        f"💡 **Koçun Notu:** {top_advice}"
+                    )
+
+                # C) Yatırım Portföyü Sorgusu
+                if any(k in low for k in ["portföy", "portfoy", "varlıklarım", "yatırımlarım"]):
+                    conn.close()
+                    invs = get_custom_investments()
+                    inv_lines = [f"• **{i['name']}** (*{i['category']}*): **{format_asset_quantity(i['quantity'], i['unit'])}**" for i in invs]
+                    inv_text = "\n".join(inv_lines) if inv_lines else "• Henüz adet/miktar bazlı yatırım varlığı eklenmemiş."
+                    return (
+                        f"📈 **Yatırım Havuzu & Varlık Portföyün:**\n"
+                        f"• Yatırım İçin Ayrılan Bütçe Havuzu: **{format_tl(metrics['investment_pool'])}**\n\n"
+                        f"**Kayıtlı Varlıkların:**\n{inv_text}"
+                    )
+
+                # D) Genel Nakit Bakiye & Hesap Özeti Sorgusu
+                cur.execute("SELECT name, type, balance FROM accounts WHERE type IN ('Nakit', 'Banka') ORDER BY id ASC")
+                accs = cur.fetchall()
+                conn.close()
+                acc_lines = [f"• **{a['name']}** ({a['type']}): **{format_tl(a['balance'])}**" for a in accs]
+                return (
+                    f"💵 **Nakit & Banka Bakiyesi Özeti:**\n"
+                    + ("\n".join(acc_lines) if acc_lines else "• Kayıtlı nakit/banka hesabı yok.")
+                    + f"\n\n💰 **Toplam Net Nakit & Banka:** **{format_tl(metrics['liquid_assets'])}**\n"
+                    f"💼 **Yatırım Havuzu:** **{format_tl(metrics['investment_pool'])}**\n"
+                    f"💳 **Bu Ay Ödenecek Kart Borcu:** **{format_tl(metrics['total_cc_period_debt'])}**\n"
+                    f"🛡️ **Günlük Güvenli Harcama Limitin:** **{format_tl(metrics['daily_safe_limit'])} / gün**"
+                )
+
+            # ----------------------------------------------------
+            # INTENT 6: KREDİ KARTI HARCAMASI VEYA KART BORCU ÖDEMESİ
+            # (Örn: "Garanti kartıma 1.200 TL harcama yaz")
+            # ----------------------------------------------------
+            if any(k in low for k in ["kartıma", "kartima", "karttan", "kredi kartı", "kredi karti", "karta", "maximum", "bonus", "axess", "world", "paraf", "cardfinans"]):
+                amt = _extract_amount_from_command(raw)
+                if not amt or amt <= 0:
+                    return "⚠️ Kredi kartı işlem tutarını anlayamadım. Örnek: *\"Garanti kartıma 1.200 TL harcama yaz\"*"
+
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM accounts WHERE type = 'Kredi Kartı' ORDER BY id ASC")
+                ccs = cur.fetchall()
+                if not ccs:
+                    conn.close()
+                    return "⚠️ Sistemde kayıtlı kredi kartı bulunamadı. Önce Panel sekmesinden bir kredi kartı ekleyebilirsin."
+
+                target_cc = ccs[0]
+                for c in ccs:
+                    c_words = [w for w in _tr_lower(c["name"]).split() if len(w) >= 3]
+                    if any(w in low for w in c_words):
+                        target_cc = c
+                        break
+
+                # Başlık ve kategori çıkar
+                cleaned_cc = raw
+                cleaned_cc = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası)?", " ", cleaned_cc, flags=re.IGNORECASE)
+                cleaned_cc = re.sub(r"\b(?:kartıma|kartima|karttan|karta|kredi|kartı|karti|harcama|gider|yaz|ekle|harcadım|harcadim|bugün|bugun|tl|lira)\b", " ", cleaned_cc, flags=re.IGNORECASE)
+                for w in _tr_lower(target_cc["name"]).split():
+                    if len(w) >= 3:
+                        cleaned_cc = re.sub(rf"\b{re.escape(w)}\b", " ", cleaned_cc, flags=re.IGNORECASE)
+                cc_title = " ".join(cleaned_cc.split()).strip().title()
+                if not cc_title:
+                    cc_title = f"{target_cc['name']} Kart Harcaması"
+                cc_cat = guess_category_from_text(cc_title)
+
+                cur.execute(
+                    "UPDATE accounts SET current_debt = current_debt + ?, period_debt = period_debt + ? WHERE id = ?",
+                    (amt, amt, target_cc["id"])
+                )
+                cur.execute("""
+                    INSERT INTO transactions (
+                        account_id, title, amount, category, date, type,
+                        total_installments, installment_index, is_shared, my_share, receivable_amount
+                    ) VALUES (?, ?, ?, ?, ?, 'Gider', 1, 1, 0, ?, 0.0)
+                """, (target_cc["id"], cc_title, amt, cc_cat, today_str, amt))
+                conn.commit()
+
+                cur.execute("SELECT total_limit, current_debt, period_debt FROM accounts WHERE id = ?", (target_cc["id"],))
+                upd_cc = cur.fetchone()
+                conn.close()
+
+                new_c_debt = float(upd_cc["current_debt"] or 0.0)
+                new_p_debt = float(upd_cc["period_debt"] or 0.0)
+                avail_lim = max(0.0, float(upd_cc["total_limit"] or 0.0) - new_c_debt)
+                metrics = calculate_coach_metrics()
+
+                return (
+                    f"💳 **Kredi Kartı Harcaması İşlendi!**\n"
+                    f"• Kart: **{target_cc['name']}**\n"
+                    f"• Açıklama & Kategori: **{cc_title}** (*{cc_cat}*)\n"
+                    f"• Harcama Tutarı: **-{format_tl(amt)}**\n"
+                    f"• Güncel Kart Borcu: **{format_tl(new_c_debt)}** *(Dönem Borcu: {format_tl(new_p_debt)})*\n"
+                    f"• Kalan Kullanılabilir Limit: **{format_tl(avail_lim)}**\n"
+                    f"• Güncel Günlük Harcama Limiti: **{format_tl(metrics['daily_safe_limit'])}**"
+                )
+
+            # ----------------------------------------------------
+            # INTENT 7: GELİR / GİDER EKLEME
+            # (Örn: "Bugün markete 450 TL harcadım", "Maaştan 25.000 TL gelir ekle")
+            # ----------------------------------------------------
+            amt = _extract_amount_from_command(raw)
+            is_income = any(k in low for k in ["gelir", "maaş", "maas", "yatırıldı", "kazandım", "kazandim", "prim", "avans", "tahsilat", "geldi", "burs", "kira geliri"])
+            is_expense = any(k in low for k in ["harcadım", "harcadim", "harcama", "gider", "ödedim", "odedim", "aldım", "aldim", "verdim", "fatura", "market", "markete", "yemek", "kafe", "kahve", "benzin", "yakıt", "taksi", "kira"])
+
+            if amt and amt > 0 and (is_income or is_expense or any(w in low for w in ["ekle", "yaz", "kaydet", "tl", "₺", "lira"])):
+                t_type = "Gelir" if is_income and not any(x in low for x in ["harcadım", "harcadim", "gider"]) else "Gider"
+
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute("SELECT id, name, type, balance FROM accounts WHERE type IN ('Nakit', 'Banka') ORDER BY CASE WHEN type='Banka' THEN 0 ELSE 1 END, id ASC")
+                liq_accs = cur.fetchall()
+                if not liq_accs:
+                    # Hiç nakit/banka hesabı yoksa otomatik bir Cüzdan (Nakit) hesabı aç
+                    cur.execute(
+                        "INSERT INTO accounts (name, type, balance, total_limit, current_debt, period_debt, cutoff_day, due_day, color, icon) VALUES ('Cüzdan (Nakit)', 'Nakit', 0.0, 0.0, 0.0, 0.0, 1, 10, '#10B981', 'payments')"
+                    )
+                    conn.commit()
+                    cur.execute("SELECT id, name, type, balance FROM accounts WHERE type IN ('Nakit', 'Banka') ORDER BY id ASC")
+                    liq_accs = cur.fetchall()
+
+                # Eğer "nakit" veya "cüzdan" geçiyorsa Nakit hesabı, banka adı geçiyorsa o bankayı seç
+                chosen_acc = liq_accs[0]
+                for a in liq_accs:
+                    if _tr_lower(a["name"]) in low or (a["type"] == "Nakit" and any(n in low for n in ["nakit", "cüzdan", "cuzdan"])):
+                        chosen_acc = a
+                        break
+
+                # Başlığı temizle
+                cleaned_tx = raw
+                cleaned_tx = re.sub(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*(?:tl|₺|lira|türk\s*lirası)?", " ", cleaned_tx, flags=re.IGNORECASE)
+                cleaned_tx = re.sub(
+                    r"\b(?:bugün|bugun|dün|dun|sabah|akşam|aksam|harcadım|harcadim|harcama|gider|gelir|ekle|yaz|kaydet|ödedim|odedim|aldım|aldim|geldi|yattı|yatti|tl|lira)\b",
+                    " ",
+                    cleaned_tx,
+                    flags=re.IGNORECASE
+                )
+                tx_title = " ".join(cleaned_tx.split()).strip()
+                # Türkçe yönelme/ayrılma eklerini ("markete" -> "Market", "maaştan" -> "Maaş") estetize et
+                tx_cat = guess_category_from_text(raw, is_income=(t_type == "Gelir"))
+                if not tx_title:
+                    tx_title = "Maaş / Gelir" if t_type == "Gelir" else f"{tx_cat} Harcaması"
+                else:
+                    tx_title = tx_title.title()
+
+                if t_type == "Gelir":
+                    cur.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amt, chosen_acc["id"]))
+                else:
+                    cur.execute("UPDATE accounts SET balance = balance - ? WHERE id = ?", (amt, chosen_acc["id"]))
+
+                cur.execute("""
+                    INSERT INTO transactions (
+                        account_id, title, amount, category, date, type,
+                        total_installments, installment_index, is_shared, my_share, receivable_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?, 0.0)
+                """, (chosen_acc["id"], tx_title, amt, tx_cat, today_str, t_type, amt))
+                conn.commit()
+                conn.close()
+
+                metrics = calculate_coach_metrics()
+                icon_em = "💰" if t_type == "Gelir" else "🧾"
+                sign_ch = "+" if t_type == "Gelir" else "-"
+                return (
+                    f"{icon_em} **{tx_cat} Kategorisine {format_tl(amt)} {t_type} Eklendi!**\n"
+                    f"• Açıklama: **{tx_title}** ({sign_ch}{format_tl(amt)})\n"
+                    f"• İşlenen Hesap: **{chosen_acc['name']}**\n"
+                    f"• Güncel Toplam Nakit & Banka Bakiyesi: **{format_tl(metrics['liquid_assets'])}**\n"
+                    f"• Güncel Günlük Harcama Limiti: **{format_tl(metrics['daily_safe_limit'])}**"
+                )
+
+            # ----------------------------------------------------
+            # INTENT 8: ANLAŞILAMAYAN KOMUT & YARDIM REHBERİ
+            # ----------------------------------------------------
+            return (
+                "🤔 Bu komutu tam anlayamadım ama senin için aşağıdaki tüm işlemleri anında yapabilirim:\n\n"
+                "🧾 **Gelir / Gider Ekleme:**\n"
+                "• *\"Bugün markete 450 TL harcadım\"*\n"
+                "• *\"Maaştan 25.000 TL gelir ekle\"*\n\n"
+                "🤝 **Ortak Harcama Bölüşümü & Alacaklar (Bölüşüm Sekmesi):**\n"
+                "• *\"Ahmet ile 1.200 TL ortak yemek harcadık\"*\n"
+                "• *\"3 kişi 1.500 TL restoran hesabı bölüştük\"*\n"
+                "• *\"Burak'tan 500 TL alacak ekle\"* / *\"Ahmet borcunu ödedi\"*\n\n"
+                "🎯 **Birikim Hedefleri (Birikim Sekmesi):**\n"
+                "• *\"50.000 TL Tatil birikim hedefi ekle\"*\n"
+                "• *\"Tatil hedefine 2.500 TL birikim ekle\"*\n\n"
+                "💳 **Kredi Kartı & Abonelik İşlemleri:**\n"
+                "• *\"Garanti kartıma 1.200 TL harcama yaz\"* / *\"Kart borcum ne kadar?\"*\n"
+                "• *\"Her ayın 15'inde 200 TL Spotify aboneliği ekle\"*\n\n"
+                "📈 **Yatırım Havuzu & Varlık Portföyü:**\n"
+                "• *\"Ana hesaptan yatırıma 3.000 TL aktar\"*\n"
+                "• *\"Portföyüme 5 gram altın ekle\"* / *\"2 adet THYAO hissesi ekle\"*\n\n"
+                "🛡️ **Bakiye, Koç & Gizlilik:**\n"
+                "• *\"Bugün ne kadar harcayabilirim?\"* / *\"Bakiyeleri gizle\"*"
+            )
+        except Exception as ex:
+            return (
+                f"⚠️ İşlem sırasında beklenmeyen bir durum oluştu ({str(ex)}), ancak verilerin güvende.\n"
+                "Lütfen komutu şu örneklerdeki gibi tekrar dene:\n"
+                "• *\"Bugün markete 450 TL harcadım\"*\n"
+                "• *\"Maaştan 25.000 TL gelir ekle\"*\n"
+                "• *\"Bugün ne kadar harcayabilirim?\"*"
+            )
+
+    # ASİSTAN SOHBET BALONCUKLARI OLUŞTURUCU (#D4AF37 Şampanya Altını & Koyu Tema Uyumlu)
+    def build_assistant_bubble_list():
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT sender, message, created_at FROM assistant_messages ORDER BY id ASC")
+        rows = cur.fetchall()
+        conn.close()
+
+        bubbles = []
+        for r in rows:
+            is_user = (r["sender"] == "user")
+            display_msg = mask_chat_text_for_privacy(r["message"] or "")
+            time_lbl = r["created_at"] or ""
+
+            if is_user:
+                bubbles.append(
+                    ft.Row([
+                        ft.Container(
+                            content=ft.Column([
+                                ft.Row([
+                                    ft.Text("Sen", size=10, color=GOLD, weight=ft.FontWeight.BOLD),
+                                    ft.Text(time_lbl, size=9.5, color="#CBD5E1"),
+                                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, spacing=10),
+                                ft.Text(display_msg, size=13, color="white", selectable=True),
+                            ], spacing=3, tight=True),
+                            padding=pad.symmetric(horizontal=13, vertical=10),
+                            border_radius=14,
+                            bgcolor="#1E293B",
+                            border=border.all(1.2, GOLD),
+                            width=295,
+                        )
+                    ], alignment=ft.MainAxisAlignment.END)
+                )
+            else:
+                bubbles.append(
+                    ft.Row([
+                        ft.Container(
+                            content=ft.Column([
+                                ft.Row([
+                                    ft.Row([
+                                        ft.Icon(Icons.SMART_TOY, color=GOLD, size=15),
+                                        ft.Text("FinansKoç Asistan", size=10.5, color=GOLD, weight=ft.FontWeight.BOLD),
+                                    ], spacing=5),
+                                    ft.Text(time_lbl, size=9.5, color=TEXT_MUTED),
+                                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                ft.Markdown(
+                                    display_msg,
+                                    selectable=True,
+                                    extension_set=ft.MarkdownExtensionSet.GITHUB_WEB
+                                ) if hasattr(ft, "Markdown") else ft.Text(display_msg, size=12.5, color="#F8FAFC"),
+                            ], spacing=4, tight=True),
+                            padding=pad.symmetric(horizontal=13, vertical=10),
+                            border_radius=14,
+                            bgcolor="#0F172A",
+                            border=border.all(1, "#334155"),
+                            width=315,
+                        )
+                    ], alignment=ft.MainAxisAlignment.START)
+                )
+        return bubbles
+
+    # HIZLI ASİSTAN MODAL PENCERESİ (Her ekrandan veya sağ alttaki altın asistan butonundan açılabilir)
+    modal_chat_listview = ft.ListView(spacing=10, auto_scroll=True, expand=True)
+    modal_chat_input = ft.TextField(
+        hint_text="Komut yazın (Örn: Bugün markete 450 TL harcadım)...",
+        border_radius=12,
+        bgcolor="#0F172A",
+        border_color=GOLD,
+        focused_border_color=GOLD,
+        color="white",
+        text_size=13,
+        expand=True,
+    )
+
+    def refresh_assistant_modal_messages():
+        modal_chat_listview.controls = build_assistant_bubble_list()
+        try:
+            modal_chat_listview.update()
+        except Exception:
+            pass
+
+    def handle_send_assistant_command(raw_cmd_text: str, from_modal=False):
+        cmd = (raw_cmd_text or "").strip()
+        if not cmd:
+            return
+        save_assistant_message("user", cmd)
+        bot_reply = process_assistant_nlp_command(cmd)
+        save_assistant_message("bot", bot_reply)
+        render_current_view()
+        if from_modal:
+            refresh_assistant_modal_messages()
+        page.update()
+
+    def on_modal_chat_submit(e=None):
+        txt = (modal_chat_input.value or "").strip()
+        if not txt:
+            return
+        modal_chat_input.value = ""
+        handle_send_assistant_command(txt, from_modal=True)
+
+    modal_chat_input.on_submit = on_modal_chat_submit
+
+    def open_assistant_chat_modal(e=None):
+        refresh_assistant_modal_messages()
+        show_popup(assistant_chat_dialog)
+
+    assistant_chat_dialog = ft.AlertDialog(
+        bgcolor="#111827",
+        title=ft.Row([
+            ft.Row([
+                ft.Icon(Icons.SMART_TOY, color=GOLD, size=22),
+                ft.Column([
+                    ft.Text("FinansKoç Asistan Botu", size=15, weight=ft.FontWeight.BOLD, color=GOLD),
+                    ft.Text("Çevrimdışı Doğal Dil Komut Merkezi", size=10, color=TEXT_MUTED),
+                ], spacing=1),
+            ], spacing=8),
+            ft.Row([
+                ft.IconButton(
+                    icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                    icon_color=GOLD,
+                    icon_size=18,
+                    tooltip="Gizlilik Modu (****)",
+                    on_click=lambda e: (toggle_privacy_mode(), refresh_assistant_modal_messages())
+                ),
+                ft.IconButton(
+                    icon=Icons.DELETE_SWEEP,
+                    icon_color=TEXT_MUTED,
+                    icon_size=18,
+                    tooltip="Sohbet Geçmişini Temizle",
+                    on_click=clear_assistant_history
+                ),
+            ], spacing=0)
+        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+        content=ft.Container(
+            content=ft.Column([
+                ft.Container(
+                    content=modal_chat_listview,
+                    expand=True,
+                    padding=6,
+                    border_radius=12,
+                    bgcolor="#1E293B",
+                    border=border.all(1, GOLD)
+                ),
+                ft.Row([
+                    TextButton("🛒 450₺ Market", on_click=lambda e: handle_send_assistant_command("Bugün markete 450 TL harcadım", from_modal=True)),
+                    TextButton("🤝 Ortak Bölüşüm", on_click=lambda e: handle_send_assistant_command("Ahmet ile 1.200 TL ortak yemek harcadık", from_modal=True)),
+                    TextButton("🎯 Birikim Hedefi", on_click=lambda e: handle_send_assistant_command("50.000 TL Tatil birikim hedefi ekle", from_modal=True)),
+                    TextButton("🛡️ Günlük Limit?", on_click=lambda e: handle_send_assistant_command("Bugün ne kadar harcayabilirim?", from_modal=True)),
+                    TextButton("💳 Kart Borcum?", on_click=lambda e: handle_send_assistant_command("Kart borcum ne kadar?", from_modal=True)),
+                ], scroll=ft.ScrollMode.AUTO, spacing=4),
+                ft.Row([
+                    modal_chat_input,
+                    ft.IconButton(
+                        icon=Icons.SEND,
+                        icon_color="#0F172A",
+                        bgcolor=GOLD,
+                        tooltip="Gönder",
+                        on_click=on_modal_chat_submit
+                    )
+                ], spacing=6),
+            ], spacing=8),
+            width=370,
+            height=470,
+        ),
+        actions=[
+            TextButton("Tam Ekran Asistan Sekmesine Git", on_click=lambda e: (close_popup(assistant_chat_dialog), switch_to_assistant_tab())),
+            Button("Kapat", bgcolor="#334155", color="white", on_click=lambda e: close_popup(assistant_chat_dialog)),
+        ]
+    )
+
     # ==========================================
     # SEKMELERİN GÖRÜNÜMLERİ (VIEWS)
     # ==========================================
@@ -1782,18 +5069,23 @@ def main(page: ft.Page):
                 )
             )
 
-        # 2. Kredi Kartlarım (Toplam Limit, Kullanılabilir Limit, Bu Ay Ödenecek Borç & İleri Taksit Blokesi Ayrımlı)
+        # 2. Kredi Kartlarım (Toplam Limit, Kullanılabilir Limit, Hesap Kesim / Son Ödeme Günleri & Borç Yönetimi)
         cc_widgets = []
         for cc in credit_cards:
             t_limit = cc["total_limit"] or 0.0
             c_debt = cc["current_debt"] or 0.0  # Toplam kullanılan (bloke) limit
             p_debt = cc["period_debt"] if "period_debt" in cc.keys() and cc["period_debt"] is not None else 0.0
             p_debt = min(c_debt, max(0.0, p_debt))
+            c_day = int(cc["cutoff_day"] if "cutoff_day" in cc.keys() and cc["cutoff_day"] is not None else 15)
+            d_day = int(cc["due_day"] if "due_day" in cc.keys() and cc["due_day"] is not None else 25)
+            days_to_cutoff, _ = calculate_days_until_day(c_day, metrics["today"])
+            days_to_due, _ = calculate_days_until_day(d_day, metrics["today"])
             future_installment_debt = max(0.0, c_debt - p_debt)
             avail_limit = max(0.0, t_limit - c_debt)
             usage_ratio = min(1.0, c_debt / t_limit) if t_limit > 0 else 0.0
             usage_pct = int(usage_ratio * 100)
             bar_color = DANGER if usage_pct >= 80 else (WARNING if usage_pct >= 50 else ACCENT)
+            due_badge_color = DANGER if (p_debt > 0 and days_to_due <= 3) else (WARNING if (p_debt > 0 and days_to_due <= 7) else "#334155")
 
             cc_widgets.append(
                 ft.Container(
@@ -1803,7 +5095,7 @@ def main(page: ft.Page):
                                 ft.Icon(Icons.CREDIT_CARD, color="#818CF8", size=22),
                                 ft.Column([
                                     ft.Text(cc["name"], size=15, weight=ft.FontWeight.BOLD, color="white"),
-                                    ft.Text("Borçlanma Aracı • Nakit Bakiyeye Eklenmez", size=10, color=TEXT_MUTED),
+                                    ft.Text("Borçlanma Aracı • Limit Nakit Bakiyeye Eklenmez", size=10, color=TEXT_MUTED),
                                 ], spacing=1),
                             ], spacing=8),
                             ft.Row([
@@ -1817,8 +5109,8 @@ def main(page: ft.Page):
                                     icon=Icons.EDIT,
                                     icon_color="#818CF8",
                                     icon_size=17,
-                                    tooltip="Limitleri ve Bu Ay Ödenecek Taksit/Dönem Borcunu Düzenle",
-                                    on_click=lambda e, cid=cc["id"], cname=cc["name"], tlim=t_limit, alim=avail_limit, pdebt=p_debt: open_edit_cc_limits_dialog(cid, cname, tlim, alim, pdebt)
+                                    tooltip="Limitleri, Hesap Kesim / Son Ödeme Gününü ve Dönem Borcunu Düzenle",
+                                    on_click=lambda e, cid=cc["id"], cname=cc["name"], tlim=t_limit, alim=avail_limit, pdebt=p_debt, cday=c_day, dday=d_day: open_edit_cc_limits_dialog(cid, cname, tlim, alim, pdebt, cday, dday)
                                 ),
                                 ft.IconButton(
                                     icon=Icons.RESTART_ALT,
@@ -1837,14 +5129,50 @@ def main(page: ft.Page):
                             ], spacing=0)
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
 
-                        # TOPLAM LİMİT & KULLANILABİLİR LİMİT AYRI KART KUTULARI
+                        # HESAP KESİM GÜNÜ VE SON ÖDEME GÜNÜ BİLGİ ŞERİDİ
+                        ft.Row([
+                            ft.Container(
+                                content=ft.Row([
+                                    ft.Icon(Icons.CONTENT_CUT, color="#38BDF8", size=14),
+                                    ft.Text(
+                                        f"Hesap Kesim: Ayın {c_day}'i " + ("(Bugün!)" if days_to_cutoff == 0 else f"({days_to_cutoff} gün)"),
+                                        size=10.5,
+                                        color="#E2E8F0",
+                                        weight=ft.FontWeight.W_600
+                                    ),
+                                ], spacing=4),
+                                padding=pad.symmetric(horizontal=8, vertical=5),
+                                border_radius=8,
+                                bgcolor="#0F172A",
+                                border=border.all(1, "#334155"),
+                                expand=True,
+                            ),
+                            ft.Container(
+                                content=ft.Row([
+                                    ft.Icon(Icons. EVENT_AVAILABLE, color=WARNING if (p_debt > 0 and days_to_due <= 7) else ACCENT, size=14),
+                                    ft.Text(
+                                        f"Son Ödeme: Ayın {d_day}'i " + ("(Bugün!)" if days_to_due == 0 else f"({days_to_due} gün)"),
+                                        size=10.5,
+                                        color="white",
+                                        weight=ft.FontWeight.W_600
+                                    ),
+                                ], spacing=4),
+                                padding=pad.symmetric(horizontal=8, vertical=5),
+                                border_radius=8,
+                                bgcolor=due_badge_color if (p_debt > 0 and days_to_due <= 7) else "#0F172A",
+                                border=border.all(1, due_badge_color),
+                                expand=True,
+                            ),
+                        ], spacing=8),
+
+                        # TOPLAM LİMİT, GÜNCEL BORÇ & KALAN (KULLANILABİLİR) LİMİT AYRI KART KUTULARI
                         ft.Row([
                             ft.Container(
                                 content=ft.Column([
-                                    ft.Text("TOPLAM LİMİT", size=10, color=TEXT_MUTED, weight=ft.FontWeight.BOLD),
-                                    ft.Text(format_tl(t_limit), size=14.5, weight=ft.FontWeight.BOLD, color="#E2E8F0"),
+                                    ft.Text("TOPLAM LİMİT", size=9.5, color=TEXT_MUTED, weight=ft.FontWeight.BOLD),
+                                    ft.Text(format_tl(t_limit), size=13.5, weight=ft.FontWeight.BOLD, color="#E2E8F0"),
                                 ], spacing=3),
-                                padding=10,
+                                padding=9,
                                 border_radius=10,
                                 bgcolor="#0F172A",
                                 border=border.all(1, "#334155"),
@@ -1852,16 +5180,27 @@ def main(page: ft.Page):
                             ),
                             ft.Container(
                                 content=ft.Column([
-                                    ft.Text("KULLANILABİLİR LİMİT", size=10, color=ACCENT, weight=ft.FontWeight.BOLD),
-                                    ft.Text(format_tl(avail_limit), size=14.5, weight=ft.FontWeight.BOLD, color=ACCENT),
+                                    ft.Text("GÜNCEL BORÇ", size=9.5, color=DANGER if c_debt > 0 else TEXT_MUTED, weight=ft.FontWeight.BOLD),
+                                    ft.Text(format_tl(c_debt), size=13.5, weight=ft.FontWeight.BOLD, color=DANGER if c_debt > 0 else "#E2E8F0"),
                                 ], spacing=3),
-                                padding=10,
+                                padding=9,
+                                border_radius=10,
+                                bgcolor="#0F172A",
+                                border=border.all(1, DANGER if c_debt > 0 else "#334155"),
+                                expand=True,
+                            ),
+                            ft.Container(
+                                content=ft.Column([
+                                    ft.Text("KALAN LİMİT", size=9.5, color=ACCENT, weight=ft.FontWeight.BOLD),
+                                    ft.Text(format_tl(avail_limit), size=13.5, weight=ft.FontWeight.BOLD, color=ACCENT),
+                                ], spacing=3),
+                                padding=9,
                                 border_radius=10,
                                 bgcolor="#0F172A",
                                 border=border.all(1, "#10B981"),
                                 expand=True,
                             ),
-                        ], spacing=8),
+                        ], spacing=6),
 
                         ft.ProgressBar(value=usage_ratio, color=bar_color, bgcolor="#0F172A"),
 
@@ -1875,10 +5214,6 @@ def main(page: ft.Page):
                                 ft.Row([
                                     ft.Text("⏳ İleri Aylar Taksit Blokesi (Şimdi Ödenmez):", size=11, color=TEXT_MUTED),
                                     ft.Text(format_tl(future_installment_debt), size=11.5, weight=ft.FontWeight.BOLD, color=WARNING if future_installment_debt > 0 else TEXT_MUTED),
-                                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                                ft.Row([
-                                    ft.Text("📌 Toplam Kullanılan Limit (Bloke):", size=10.5, color=TEXT_MUTED),
-                                    ft.Text(format_tl(c_debt), size=11, color="#CBD5E1"),
                                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                             ], spacing=4),
                             padding=10,
@@ -1943,6 +5278,80 @@ def main(page: ft.Page):
             ) for adv in metrics["advice"]
         ]
 
+        # 3. Özel Yatırım Varlıkları Portföyü (Fon, Hisse, Kripto, Döviz, Altın/Gümüş, Gayrimenkul vb. - Fiyat Takipsiz, Sadece Miktar/Adet)
+        custom_invs = get_custom_investments()
+        cat_color_map = {k: col for k, _, col, _ in INVESTMENT_CATEGORIES}
+        inv_asset_cards = []
+        for inv in custom_invs:
+            c_col = cat_color_map.get(inv["category"], "#38BDF8")
+            inv_asset_cards.append(
+                ft.Container(
+                    content=ft.Row([
+                        ft.Column([
+                            ft.Row([
+                                ft.Container(
+                                    content=ft.Text(inv["category"], size=9.5, color="white", weight=ft.FontWeight.BOLD),
+                                    bgcolor=c_col,
+                                    padding=pad.symmetric(horizontal=7, vertical=2),
+                                    border_radius=6
+                                ),
+                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color="white"),
+                            ], spacing=6),
+                        ], spacing=2, expand=True),
+                        ft.Row([
+                            ft.Text(
+                                format_asset_quantity(inv["quantity"], inv["unit"]),
+                                size=14,
+                                weight=ft.FontWeight.BOLD,
+                                color=c_col
+                            ),
+                            ft.IconButton(
+                                icon=Icons.EDIT,
+                                icon_color="#94A3B8",
+                                icon_size=16,
+                                tooltip="Miktarı / Varlığı Düzenle",
+                                on_click=lambda e, item=dict(inv): open_investment_asset_dialog(edit_item=item)
+                            ),
+                            ft.IconButton(
+                                icon=Icons.DELETE_OUTLINE,
+                                icon_color=DANGER,
+                                icon_size=16,
+                                tooltip="Bu Varlığı Sil",
+                                on_click=lambda e, iid=inv["id"], iname=inv["name"]: confirm_action(
+                                    "Yatırım Varlığını Sil",
+                                    f"'{iname}' varlığını portföyünüzden silmek istiyor musunuz?",
+                                    lambda: delete_single_investment(iid, iname)
+                                )
+                            ),
+                        ], spacing=0),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    padding=pad.symmetric(horizontal=12, vertical=8),
+                    border_radius=10,
+                    bgcolor="#1E293B",
+                    border=border.all(1, "#334155")
+                )
+            )
+
+        if not inv_asset_cards:
+            inv_asset_cards.append(
+                ft.Container(
+                    content=ft.Row([
+                        ft.Icon(Icons.ADD_CHART, color=ACCENT, size=20),
+                        ft.Text(
+                            "Henüz yatırım varlığı eklenmedi. Hisse Senedi (örn. THYAO), Fon, Kripto, Döviz, Eurobond, Altın/Gümüş veya Gayrimenkul eklemek için dokunun.",
+                            size=11.5,
+                            color=TEXT_MUTED,
+                            expand=True
+                        )
+                    ], spacing=8),
+                    padding=12,
+                    border_radius=10,
+                    bgcolor="#1E293B",
+                    border=border.all(1, "#334155"),
+                    on_click=lambda e: open_investment_asset_dialog()
+                )
+            )
+
         active_today = metrics["today"]
         m_name = metrics["month_name"]
         m_total_days = metrics["num_days"]
@@ -1960,6 +5369,24 @@ def main(page: ft.Page):
                             ft.Text("Finansal Durumun", size=20, weight=ft.FontWeight.BOLD, color="white"),
                         ], spacing=2),
                         ft.Row([
+                            ft.IconButton(
+                                icon=Icons.SMART_TOY,
+                                icon_color=GOLD,
+                                tooltip="FinansKoç Asistan Botu (Sohbet Ederek İşlem Yap)",
+                                on_click=open_assistant_chat_modal
+                            ),
+                            ft.IconButton(
+                                icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                                icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                                tooltip="Gizlilik Modu: Tüm Bakiye, Varlık ve İşlem Tutarlarını Gizle / Göster (****)",
+                                on_click=toggle_privacy_mode
+                            ),
+                            ft.IconButton(
+                                icon=Icons.ANALYTICS,
+                                icon_color=ACCENT,
+                                tooltip="Hesap Dökümü / Ekstre Analizi (Toplu İşle)",
+                                on_click=open_statement_analyzer_dialog
+                            ),
                             ft.IconButton(
                                 icon=Icons.CALENDAR_MONTH,
                                 icon_color="#818CF8",
@@ -1981,25 +5408,72 @@ def main(page: ft.Page):
                         ], spacing=0)
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     
+                    # AKILLI FİNANS KOÇU & GÜNLÜK HARCAMA LİMİTİ KARTI (MODÜL 2)
                     ft.Container(
                         content=ft.Column([
                             ft.Row([
                                 ft.Row([
-                                    ft.Icon(Icons.SHIELD_OUTLINED, color=ACCENT, size=20),
-                                    ft.Text("GÜNLÜK GÜVENLİ LİMİT", size=11, color=ACCENT, weight=ft.FontWeight.BOLD),
+                                    ft.Icon(Icons.SHIELD_OUTLINED, color=ACCENT if metrics["daily_safe_limit"] > 300 else WARNING, size=20),
+                                    ft.Text("AKILLI FİNANS KOÇU • GÜNLÜK HARCAMA LİMİTİ", size=10.5, color=ACCENT if metrics["daily_safe_limit"] > 300 else WARNING, weight=ft.FontWeight.BOLD),
                                 ], spacing=6),
                                 ft.Container(
                                     content=ft.Text(f"📅 {m_name} ({active_today.day}/{m_total_days}) • {rem_days} Gün Kaldı", size=10.5, color="white", weight=ft.FontWeight.BOLD),
-                                    bgcolor="#065F46",
+                                    bgcolor="#065F46" if metrics["daily_safe_limit"] > 300 else "#92400E",
                                     padding=pad.symmetric(horizontal=9, vertical=3),
                                     border_radius=10,
                                     on_click=open_calendar_dialog,
                                     tooltip="Takvimi açmak veya tarihi kalibre etmek için dokunun"
                                 )
                             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                            ft.Text(format_tl(metrics["daily_safe_limit"]), size=26, weight=ft.FontWeight.BOLD, color="white"),
-                            ft.Text(f"{m_name} ayı {m_total_days} gün çekiyor. Ay sonuna kalan {rem_days} gün için günlük güvenli nakit/banka bütçeniz.", size=11, color=TEXT_MUTED)
-                        ]),
+                            ft.Row([
+                                ft.Text(format_tl(metrics["daily_safe_limit"]), size=26, weight=ft.FontWeight.BOLD, color="white"),
+                                ft.Container(
+                                    content=ft.Text(
+                                        "🟢 Güvenli Bölge" if metrics["daily_safe_limit"] > 500 else ("🟡 Kontrollü Harca" if metrics["daily_safe_limit"] > 150 else "🔴 Kritik Limit"),
+                                        size=10.5,
+                                        color="white",
+                                        weight=ft.FontWeight.BOLD
+                                    ),
+                                    bgcolor="#065F46" if metrics["daily_safe_limit"] > 500 else ("#92400E" if metrics["daily_safe_limit"] > 150 else DANGER),
+                                    padding=pad.symmetric(horizontal=8, vertical=4),
+                                    border_radius=8
+                                )
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Container(
+                                content=ft.Column([
+                                    ft.Row([
+                                        ft.Text("💵 Net Nakit & Banka Bakiyesi:", size=11, color=TEXT_MUTED),
+                                        ft.Text(format_tl(metrics["liquid_assets"]), size=11.5, weight=ft.FontWeight.BOLD, color=ACCENT),
+                                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                    ft.Row([
+                                        ft.Text(
+                                            f"💳 Bu Ay Ödenecek Kart Borcu" + (f" (Son Ödeme: {metrics['nearest_due_days']}g)" if metrics.get("nearest_due_days") is not None else "") + ":",
+                                            size=11,
+                                            color=TEXT_MUTED
+                                        ),
+                                        ft.Text(f"-{format_tl(metrics['total_cc_period_debt'])}", size=11.5, weight=ft.FontWeight.BOLD, color=DANGER if metrics["total_cc_period_debt"] > 0 else TEXT_MUTED),
+                                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                    ft.Row([
+                                        ft.Text("📅 Bekleyen Otomatik Abonelikler:", size=11, color=TEXT_MUTED),
+                                        ft.Text(f"-{format_tl(metrics['upcoming_subs'])}", size=11.5, weight=ft.FontWeight.BOLD, color=WARNING if metrics["upcoming_subs"] > 0 else TEXT_MUTED),
+                                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                    ft.Divider(color="#334155", height=6),
+                                    ft.Row([
+                                        ft.Text(f"🛡️ Kalan {rem_days} Gün İçin Net Güvenli Bütçe:", size=11, color="white", weight=ft.FontWeight.W_600),
+                                        ft.Text(format_tl(metrics["safe_budget"]), size=12, weight=ft.FontWeight.BOLD, color="white"),
+                                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                ], spacing=3),
+                                padding=10,
+                                border_radius=10,
+                                bgcolor="#0F172A",
+                                border=border.all(1, "#334155")
+                            ),
+                            ft.Text(
+                                "ℹ️ Kredi kartı limiti borçlanma yetkisidir, nakit bakiyeye eklenmez. Günlük limitiniz kalan nakit paranızdan kart dönem borcu ve sabit giderler düşülerek hesaplanır.",
+                                size=10.5,
+                                color=TEXT_MUTED
+                            )
+                        ], spacing=8),
                         padding=16,
                         border_radius=16,
                         bgcolor="#1E293B",
@@ -2021,6 +5495,69 @@ def main(page: ft.Page):
                 padding=pad.symmetric(horizontal=16, vertical=8)
             ),
 
+            # BÖLÜM 1B: AYRI YATIRIM HAVUZU (YATIRIM İÇİN AYRILAN BÜTÇE - HARCAMA BÜTÇESİNDEN AYRI)
+            ft.Container(
+                content=ft.Container(
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Row([
+                                ft.Icon(Icons.SAVINGS, color="#38BDF8", size=20),
+                                ft.Column([
+                                    ft.Text("Yatırım İçin Ayrılan Bütçe Havuzu", size=14, weight=ft.FontWeight.BOLD, color="white"),
+                                    ft.Text("Ana harcama bütçesinden ve günlük limitten ayrı tutulur", size=10, color=TEXT_MUTED),
+                                ], spacing=1),
+                            ], spacing=8),
+                            ft.Text(format_tl(metrics["investment_pool"]), size=17, weight=ft.FontWeight.BOLD, color="#38BDF8"),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([
+                            Button(
+                                "➕ Nakitten Havuza Aktar",
+                                bgcolor="#0284C7",
+                                color="white",
+                                expand=True,
+                                on_click=lambda e: open_investment_pool_dialog("to_pool")
+                            ),
+                            Button(
+                                "↩️ Havuzdan Nakde Çek",
+                                bgcolor="#334155",
+                                color="white",
+                                expand=True,
+                                on_click=lambda e: open_investment_pool_dialog("to_cash")
+                            ),
+                        ], spacing=8)
+                    ], spacing=10),
+                    padding=14,
+                    border_radius=14,
+                    bgcolor="#0F172A",
+                    border=border.all(1, "#0284C7")
+                ),
+                padding=pad.symmetric(horizontal=16, vertical=4)
+            ),
+
+            # BÖLÜM 1C: YATIRIM VARLIKLARIM PORTFÖYÜ (FON, HİSSE, KRİPTO, DÖVİZ, ALTIN/GÜMÜŞ, GAYRİMENKUL VB. - FİYAT TAKİPSİZ, SADECE MİKTAR/ADET)
+            ft.Container(
+                content=ft.Container(
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Row([
+                                ft.Icon(Icons.ADD_CHART, color=ACCENT, size=20),
+                                ft.Column([
+                                    ft.Text("Yatırım Varlıklarım (Miktar / Adet)", size=14, weight=ft.FontWeight.BOLD, color="white"),
+                                    ft.Text("Fiyat takibi yoktur • Hisse, Fon, Kripto, Döviz, Altın vb. adet/miktar listesi", size=10, color=TEXT_MUTED),
+                                ], spacing=1),
+                            ], spacing=8),
+                            Button("➕ Varlık Ekle", bgcolor=ACCENT, color="white", on_click=lambda e: open_investment_asset_dialog()),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Column(inv_asset_cards, spacing=6),
+                    ], spacing=10),
+                    padding=14,
+                    border_radius=14,
+                    bgcolor="#0F172A",
+                    border=border.all(1, "#334155")
+                ),
+                padding=pad.symmetric(horizontal=16, vertical=4)
+            ),
+
             # BÖLÜM 2: KREDİ KARTLARIM (LİMİT, GÜNCEL BORÇ VE KALAN LİMİT)
             ft.Container(
                 content=ft.Column([
@@ -2040,24 +5577,47 @@ def main(page: ft.Page):
             ),
 
             ft.Container(
-                content=ft.Row([
-                    Button(
-                        "İşlem Ekle",
-                        icon=Icons.ADD,
-                        bgcolor=PRIMARY,
-                        color="white",
-                        expand=True,
-                        on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog))
+                content=ft.Column([
+                    ft.Container(
+                        content=ft.Row([
+                            ft.Row([
+                                ft.Icon(Icons.SMART_TOY, color=GOLD, size=24),
+                                ft.Column([
+                                    ft.Text("🤖 FinansKoç Asistan Botu (Sohbet İle İşlem Yap)", size=13.5, weight=ft.FontWeight.BOLD, color=GOLD),
+                                    ft.Text("Menülerde gezmeden yazın: 'Bugün markete 450 TL harcadım', 'Bugün ne kadar harcayabilirim?'", size=10.5, color="#E2E8F0"),
+                                ], spacing=1, expand=True),
+                            ], spacing=10, expand=True),
+                            Button("💬 Sohbeti Aç", bgcolor=GOLD, color="#0F172A", on_click=open_assistant_chat_modal),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        padding=12,
+                        border_radius=14,
+                        bgcolor="#0F172A",
+                        border=border.all(1.5, GOLD),
+                        on_click=open_assistant_chat_modal
                     ),
+                    ft.Row([
+                        Button(
+                            "➕ İşlem Ekle",
+                            bgcolor=PRIMARY,
+                            color="white",
+                            expand=True,
+                            on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog))
+                        ),
+                        Button(
+                            "📷 Kamera Fiş OCR",
+                            bgcolor="#334155",
+                            color="white",
+                            expand=True,
+                            on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())
+                        ),
+                    ], spacing=8),
                     Button(
-                        "Fiş Tara",
-                        icon=Icons.DOCUMENT_SCANNER,
-                        bgcolor="#334155",
+                        "📄 PDF Hesap Dökümü / Ekstre Analizi (Toplu İşle)",
+                        bgcolor="#065F46",
                         color="white",
-                        expand=True,
-                        on_click=lambda e: (refresh_account_dropdown(), simulate_ocr_scan(), show_popup(add_transaction_dialog))
+                        on_click=open_statement_analyzer_dialog
                     ),
-                ], spacing=10),
+                ], spacing=8),
                 padding=pad.symmetric(horizontal=16, vertical=4)
             ),
 
@@ -2075,6 +5635,7 @@ def main(page: ft.Page):
 
     # SEKME 1: İŞLEMLER & TAKSİTLER
     def view_transactions():
+        process_due_subscriptions(silent=True)
         conn = get_db()
         cur = conn.cursor()
         cur.execute("""
@@ -2092,7 +5653,14 @@ def main(page: ft.Page):
             sign = "-" if is_expense else "+"
             
             badge = None
-            if r["total_installments"] > 1:
+            if "Otomatik Ödeme" in (r["title"] or ""):
+                badge = ft.Container(
+                    content=ft.Text("⚡ Otomatik Ödeme", size=10, color="#A7F3D0", weight=ft.FontWeight.BOLD),
+                    bgcolor="#065F46",
+                    padding=pad.symmetric(horizontal=6, vertical=2),
+                    border_radius=6
+                )
+            elif r["total_installments"] > 1:
                 badge = ft.Container(
                     content=ft.Text(f"Taksit {r['installment_index']}/{r['total_installments']}", size=10, color="#C7D2FE"),
                     bgcolor="#3730A3",
@@ -2126,7 +5694,7 @@ def main(page: ft.Page):
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
 
             sub_info = ft.Row([
-                ft.Text(f"{r['date']} • {r['category']} • {r['acc_name'] or 'Silinmiş Hesap'}", size=11, color=TEXT_MUTED),
+                ft.Text(f"{r['date']} • {r['category']} • {r['acc_name'] or 'Genel Hesap'}", size=11, color=TEXT_MUTED),
                 badge if badge else ft.Container()
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
 
@@ -2155,6 +5723,18 @@ def main(page: ft.Page):
                     ft.Text("İşlem & Taksit Geçmişi", size=18, weight=ft.FontWeight.BOLD, color="white"),
                     ft.Row([
                         ft.IconButton(
+                            icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            tooltip="Gizlilik Modu (****)",
+                            on_click=toggle_privacy_mode
+                        ),
+                        ft.IconButton(
+                            icon=Icons.ANALYTICS,
+                            icon_color=ACCENT,
+                            tooltip="Hesap Dökümü / Ekstre Analizi",
+                            on_click=open_statement_analyzer_dialog
+                        ),
+                        ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
                             tooltip="Sadece İşlemleri Sıfırla",
@@ -2168,36 +5748,58 @@ def main(page: ft.Page):
                         ),
                     ], spacing=0)
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Row([
+                    Button("📄 PDF Ekstre Yükle", bgcolor="#065F46", color="white", expand=True, on_click=open_statement_analyzer_dialog),
+                    Button("📷 Kamera Fiş OCR", bgcolor="#334155", color="white", expand=True, on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())),
+                ], spacing=8),
                 ft.ListView(items, spacing=8, expand=True)
             ], spacing=12, expand=True),
             padding=16,
             expand=True
         )
 
-    # SEKME 2: ABONELİKLER & SABİT GİDERLER
+    # SEKME 2: ABONELİKLER & SABİT GİDERLER (OTOMATİK ÖDEME TAKİPLİ - MODÜL 1)
     def view_subscriptions():
+        process_due_subscriptions(silent=True)
+        active_d = get_active_date()
+        current_ym = active_d.strftime("%Y-%m")
+        today_day = active_d.day
+
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT * FROM subscriptions ORDER BY billing_day ASC")
+        cur.execute("""
+            SELECT s.*, a.name as acc_name
+            FROM subscriptions s
+            LEFT JOIN accounts a ON s.account_id = a.id
+            ORDER BY s.billing_day ASC
+        """)
         subs = cur.fetchall()
         conn.close()
 
-        today_day = get_active_date().day
         total_sub_cost = sum([s["amount"] for s in subs])
 
         sub_cards = []
         for s in subs:
             b_day = s["billing_day"]
             diff = b_day - today_day
-            
-            if diff == 0:
-                day_badge = ft.Container(content=ft.Text("Bugün Kesilecek!", size=10, color="white"), bgcolor=DANGER, padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+            is_paid_this_month = ("last_paid_month" in s.keys() and s["last_paid_month"] == current_ym)
+            acc_label = s["acc_name"] or "Varsayılan Hesap"
+
+            if is_paid_this_month:
+                day_badge = ft.Container(
+                    content=ft.Text(f"✅ Otomatik Ödendi (Ayın {b_day}'i • {acc_label})", size=10, color="#A7F3D0", weight=ft.FontWeight.BOLD),
+                    bgcolor="#065F46",
+                    padding=pad.symmetric(horizontal=6, vertical=2),
+                    border_radius=6
+                )
+            elif diff == 0:
+                day_badge = ft.Container(content=ft.Text(f"Bugün Kesilecek! ({acc_label})", size=10, color="white"), bgcolor=DANGER, padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
             elif 0 < diff <= 3:
-                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Kaldı (Yaklaşıyor)", size=10, color="white"), bgcolor=WARNING, padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Kaldı • Ayın {b_day}'i ({acc_label})", size=10, color="white"), bgcolor=WARNING, padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
             elif diff < 0:
-                day_badge = ft.Container(content=ft.Text(f"Ödendi (Ayın {b_day}'i)", size=10, color=TEXT_MUTED), bgcolor="#334155", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+                day_badge = ft.Container(content=ft.Text(f"Ödendi (Ayın {b_day}'i • {acc_label})", size=10, color=TEXT_MUTED), bgcolor="#334155", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
             else:
-                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Sonra (Ayın {b_day}'i)", size=10, color="#94A3B8"), bgcolor="#1E293B", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Sonra • Ayın {b_day}'i ({acc_label})", size=10, color="#94A3B8"), bgcolor="#1E293B", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
 
             sub_cards.append(
                 ft.Container(
@@ -2205,7 +5807,7 @@ def main(page: ft.Page):
                         ft.Column([
                             ft.Text(s["name"], size=15, weight=ft.FontWeight.BOLD, color="white"),
                             day_badge
-                        ], spacing=6),
+                        ], spacing=6, expand=True),
                         ft.Row([
                             ft.Text(format_tl(s["amount"]), size=15, weight=ft.FontWeight.BOLD, color="white"),
                             ft.IconButton(
@@ -2227,8 +5829,14 @@ def main(page: ft.Page):
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Düzenli Abonelikler", size=18, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("Otomatik Abonelik Takibi", size=18, weight=ft.FontWeight.BOLD, color="white"),
                     ft.Row([
+                        ft.IconButton(
+                            icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            tooltip="Gizlilik Modu (****)",
+                            on_click=toggle_privacy_mode
+                        ),
                         ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
@@ -2239,19 +5847,26 @@ def main(page: ft.Page):
                             icon=Icons.ADD,
                             icon_color=PRIMARY,
                             tooltip="Yeni Abonelik Ekle",
-                            on_click=lambda e: show_popup(add_sub_dialog)
+                            on_click=open_add_sub_dialog
                         ),
                     ], spacing=0)
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 
                 ft.Container(
-                    content=ft.Row([
-                        ft.Column([
-                            ft.Text("Aylık Sabit Fatura Yükü", size=12, color=TEXT_MUTED),
-                            ft.Text(format_tl(total_sub_cost), size=22, weight=ft.FontWeight.BOLD, color="#F59E0B")
-                        ]),
-                        ft.Icon(Icons.CALENDAR_MONTH, size=32, color="#F59E0B")
-                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Column([
+                                ft.Text("Aylık Otomatik Fatura & Abonelik Yükü", size=12, color=TEXT_MUTED),
+                                ft.Text(format_tl(total_sub_cost), size=22, weight=ft.FontWeight.BOLD, color="#F59E0B")
+                            ]),
+                            ft.Icon(Icons.CALENDAR_MONTH, size=32, color="#F59E0B")
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Text(
+                            "⚡ Ödeme günü gelen abonelikler seçili hesabınızdan otomatik düşülür ve işlem geçmişine 'Otomatik Ödeme' olarak kaydedilir.",
+                            size=11,
+                            color=ACCENT
+                        )
+                    ], spacing=6),
                     padding=14,
                     border_radius=12,
                     bgcolor="#1E293B",
@@ -2332,12 +5947,20 @@ def main(page: ft.Page):
             content=ft.Column([
                 ft.Row([
                     ft.Text("Ortak Harcama & Alacak Takibi", size=18, weight=ft.FontWeight.BOLD, color="white"),
-                    ft.IconButton(
-                        icon=Icons.DELETE_SWEEP,
-                        icon_color=DANGER,
-                        tooltip="Sadece Alacakları Sıfırla",
-                        on_click=lambda e: confirm_action("Alacakları Sıfırla", "Tüm ortak harcama ve alacak kayıtları silinecektir. Emin misiniz?", reset_receivables_data)
-                    )
+                    ft.Row([
+                        ft.IconButton(
+                            icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            tooltip="Gizlilik Modu (****)",
+                            on_click=toggle_privacy_mode
+                        ),
+                        ft.IconButton(
+                            icon=Icons.DELETE_SWEEP,
+                            icon_color=DANGER,
+                            tooltip="Sadece Alacakları Sıfırla",
+                            on_click=lambda e: confirm_action("Alacakları Sıfırla", "Tüm ortak harcama ve alacak kayıtları silinecektir. Emin misiniz?", reset_receivables_data)
+                        )
+                    ], spacing=0)
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 
                 ft.Container(
@@ -2442,11 +6065,79 @@ def main(page: ft.Page):
                 )
             )
 
+        custom_invs = get_custom_investments()
+        cat_color_map = {k: col for k, _, col, _ in INVESTMENT_CATEGORIES}
+        inv_rows_ui = []
+        for inv in custom_invs:
+            c_col = cat_color_map.get(inv["category"], "#38BDF8")
+            inv_rows_ui.append(
+                ft.Container(
+                    content=ft.Row([
+                        ft.Column([
+                            ft.Row([
+                                ft.Container(
+                                    content=ft.Text(inv["category"], size=9.5, color="white", weight=ft.FontWeight.BOLD),
+                                    bgcolor=c_col,
+                                    padding=pad.symmetric(horizontal=7, vertical=2),
+                                    border_radius=6
+                                ),
+                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color="white"),
+                            ], spacing=6),
+                        ], spacing=2, expand=True),
+                        ft.Row([
+                            ft.Text(format_asset_quantity(inv["quantity"], inv["unit"]), size=14, weight=ft.FontWeight.BOLD, color=c_col),
+                            ft.IconButton(
+                                icon=Icons.EDIT,
+                                icon_color="#94A3B8",
+                                icon_size=16,
+                                tooltip="Varlığı / Miktarı Düzenle",
+                                on_click=lambda e, item=dict(inv): open_investment_asset_dialog(edit_item=item)
+                            ),
+                            ft.IconButton(
+                                icon=Icons.DELETE_OUTLINE,
+                                icon_color=DANGER,
+                                icon_size=16,
+                                tooltip="Bu Varlığı Sil",
+                                on_click=lambda e, iid=inv["id"], iname=inv["name"]: confirm_action(
+                                    "Yatırım Varlığını Sil",
+                                    f"'{iname}' varlığını portföyünüzden silmek istiyor musunuz?",
+                                    lambda: delete_single_investment(iid, iname)
+                                )
+                            ),
+                        ], spacing=0),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    padding=pad.symmetric(horizontal=10, vertical=6),
+                    border_radius=10,
+                    bgcolor="#0F172A",
+                    border=border.all(1, "#334155")
+                )
+            )
+
+        if not inv_rows_ui:
+            inv_rows_ui.append(
+                ft.Container(
+                    content=ft.Text(
+                        "Henüz yatırım varlığı eklenmedi. '➕ Varlık Ekle' butonuyla Fon, Hisse (örn. THYAO), Kripto, Döviz, Eurobond, Altın/Gümüş veya Gayrimenkul ekleyebilirsiniz.",
+                        size=11.5,
+                        color=TEXT_MUTED
+                    ),
+                    padding=8
+                )
+            )
+
+        inv_pool_bal = get_investment_pool_balance()
+
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Birikim Hedeflerim", size=18, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("Yatırım Portföyü & Birikim", size=17.5, weight=ft.FontWeight.BOLD, color="white"),
                     ft.Row([
+                        ft.IconButton(
+                            icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            tooltip="Gizlilik Modu (****)",
+                            on_click=toggle_privacy_mode
+                        ),
                         ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
@@ -2456,16 +6147,172 @@ def main(page: ft.Page):
                         ft.IconButton(
                             icon=Icons.ADD,
                             icon_color=PRIMARY,
-                            tooltip="Yeni Hedef Ekle",
+                            tooltip="Yeni Birikim Hedefi Ekle",
                             on_click=lambda e: show_popup(add_goal_dialog)
                         ),
                     ], spacing=0)
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+
+                # YATIRIM HAVUZU VE ÖZEL YATIRIM VARLIKLARI PORTFÖY KARTI
+                ft.Container(
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Column([
+                                ft.Text("💼 Yatırım İçin Ayrılan Bütçe Havuzu", size=12, color="#38BDF8", weight=ft.FontWeight.BOLD),
+                                ft.Text("Ana hesaptan düşülerek yatırım için ayrılan nakit havuzu", size=10, color=TEXT_MUTED),
+                                ft.Text(format_tl(inv_pool_bal), size=18, weight=ft.FontWeight.BOLD, color="white"),
+                            ], spacing=1, expand=True),
+                            ft.Column([
+                                Button("➕ Havuza Aktar", bgcolor="#0284C7", color="white", on_click=lambda e: open_investment_pool_dialog("to_pool")),
+                                Button("↩️ Nakde Çek", bgcolor="#334155", color="white", on_click=lambda e: open_investment_pool_dialog("to_cash")),
+                            ], spacing=4),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Divider(color="#334155", height=8),
+                        ft.Row([
+                            ft.Text("📈 Yatırım Varlıklarım (Miktar / Adet)", size=13, weight=ft.FontWeight.BOLD, color="white"),
+                            Button("➕ Varlık Ekle", bgcolor=ACCENT, color="white", on_click=lambda e: open_investment_asset_dialog()),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Column(inv_rows_ui, spacing=6),
+                    ], spacing=8),
+                    padding=12,
+                    border_radius=12,
+                    bgcolor="#1E293B",
+                    border=border.all(1, "#334155")
+                ),
+
+                ft.Text("Birikim Hedeflerim", size=14, weight=ft.FontWeight.BOLD, color="white"),
                 ft.ListView(goal_cards, spacing=10, expand=True)
-            ], spacing=12, expand=True),
+            ], spacing=10, expand=True),
             padding=16,
             expand=True
         )
+
+    # SEKME 5: FİNANSKOÇ ASİSTAN BOTU (TAM EKRAN SOHBET PANELİ - #D4AF37 ŞAMPANYA ALTINI & KOYU TEMA)
+    tab_chat_input = ft.TextField(
+        hint_text="Türkçe komut yazın (Örn: Bugün markete 450 TL harcadım)...",
+        border_radius=12,
+        bgcolor="#0F172A",
+        border_color=GOLD,
+        focused_border_color=GOLD,
+        color="white",
+        text_size=13.5,
+        expand=True,
+    )
+
+    def on_tab_chat_submit(e=None):
+        txt = (tab_chat_input.value or "").strip()
+        if not txt:
+            return
+        tab_chat_input.value = ""
+        handle_send_assistant_command(txt, from_modal=False)
+
+    tab_chat_input.on_submit = on_tab_chat_submit
+
+    def view_assistant():
+        bubbles = build_assistant_bubble_list()
+        quick_prompts = [
+            ("🛒 450₺ Market", "Bugün markete 450 TL harcadım"),
+            ("💰 25.000₺ Maaş", "Maaştan 25.000 TL gelir ekle"),
+            ("🤝 Ortak Yemek Bölüş", "Ahmet ile 1.200 TL ortak yemek harcadık"),
+            ("🤝 500₺ Alacak Ekle", "Burak'tan 500 TL alacak ekle"),
+            ("🎯 Tatil Hedefi Aç", "50.000 TL Tatil birikim hedefi ekle"),
+            ("🎯 Hedefe 2.500₺ Ekle", "Tatil hedefine 2.500 TL birikim ekle"),
+            ("💳 1.200₺ Kart", "Garanti kartıma 1.200 TL harcama yaz"),
+            ("❓ Kart Borcum?", "Kart borcum ne kadar?"),
+            ("📅 Spotify Abonelik", "Her ayın 15'inde 200 TL Spotify aboneliği ekle"),
+            ("💼 3.000₺ Yatırıma", "Ana hesaptan yatırıma 3.000 TL aktar"),
+            ("🪙 5 Gr Altın", "Portföyüme 5 gram altın ekle"),
+            ("📈 2 THYAO Hisse", "2 adet THYAO hissesi ekle"),
+            ("🛡️ Günlük Limitim?", "Bugün ne kadar harcayabilirim?"),
+            ("💵 Nakit Bakiyem?", "Nakit bakiyem ne kadar?"),
+            ("🔒 Bakiyeleri Gizle", "Bakiyeleri gizle"),
+            ("👁️ Gizliliği Kapat", "Gizlilik modunu kapat"),
+        ]
+
+        chip_controls = [
+            ft.Container(
+                content=ft.Text(lbl, size=11, color=GOLD, weight=ft.FontWeight.W_600),
+                padding=pad.symmetric(horizontal=10, vertical=6),
+                border_radius=16,
+                bgcolor="#0F172A",
+                border=border.all(1, GOLD),
+                on_click=lambda e, cmd_str=cmd_text: handle_send_assistant_command(cmd_str, from_modal=False),
+                tooltip=f"Komutu çalıştır: '{cmd_text}'"
+            )
+            for lbl, cmd_text in quick_prompts
+        ]
+
+        return ft.Container(
+            content=ft.Column([
+                ft.Container(
+                    content=ft.Row([
+                        ft.Row([
+                            ft.Icon(Icons.SMART_TOY, color=GOLD, size=26),
+                            ft.Column([
+                                ft.Text("FinansKoç Asistan Botu", size=17.5, weight=ft.FontWeight.BOLD, color=GOLD),
+                                ft.Text("Çevrimdışı Doğal Dil Komut Merkezi • Tüm Modüllere Tam Erişim", size=10.5, color=TEXT_MUTED),
+                            ], spacing=1),
+                        ], spacing=10),
+                        ft.Row([
+                            ft.IconButton(
+                                icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
+                                icon_color=GOLD,
+                                tooltip="Gizlilik Modu (****)",
+                                on_click=toggle_privacy_mode
+                            ),
+                            ft.IconButton(
+                                icon=Icons.DELETE_SWEEP,
+                                icon_color=DANGER,
+                                tooltip="Sohbet Geçmişini Sıfırla",
+                                on_click=clear_assistant_history
+                            ),
+                        ], spacing=0)
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    padding=pad.symmetric(horizontal=12, vertical=10),
+                    border_radius=12,
+                    bgcolor="#0F172A",
+                    border=border.all(1.2, GOLD)
+                ),
+
+                ft.Container(
+                    content=ft.ListView(bubbles, spacing=10, auto_scroll=True, expand=True),
+                    expand=True,
+                    padding=10,
+                    border_radius=14,
+                    bgcolor="#111827",
+                    border=border.all(1, "#334155")
+                ),
+
+                ft.Column([
+                    ft.Text("⚡ Tek Dokunuşla Örnek Komutlar:", size=11, color=GOLD, weight=ft.FontWeight.BOLD),
+                    ft.Row(chip_controls, scroll=ft.ScrollMode.AUTO, spacing=6),
+                ], spacing=4),
+
+                ft.Row([
+                    tab_chat_input,
+                    ft.IconButton(
+                        icon=Icons.SEND,
+                        icon_color="#0F172A",
+                        bgcolor=GOLD,
+                        icon_size=22,
+                        tooltip="Komutu Gönder",
+                        on_click=on_tab_chat_submit
+                    )
+                ], spacing=8),
+            ], spacing=10, expand=True),
+            padding=16,
+            expand=True
+        )
+
+    def switch_to_assistant_tab():
+        nonlocal current_tab_index
+        current_tab_index = 5
+        try:
+            page.navigation_bar.selected_index = 5
+        except Exception:
+            pass
+        render_current_view()
+        page.update()
 
     # GÖRÜNÜM YENİLEYİCİ
     def render_current_view():
@@ -2479,6 +6326,8 @@ def main(page: ft.Page):
             main_content_area.content = view_debts()
         elif current_tab_index == 4:
             main_content_area.content = view_savings()
+        elif current_tab_index == 5:
+            main_content_area.content = view_assistant()
 
     def on_navigation_change(e):
         nonlocal current_tab_index
@@ -2486,11 +6335,23 @@ def main(page: ft.Page):
         render_current_view()
         page.update()
 
+    # Sağ Alt Köşe Hızlı Asistan Sohbet Butonu (Şampanya Altını #D4AF37 Tasarım)
+    try:
+        page.floating_action_button = ft.FloatingActionButton(
+            icon=Icons.SMART_TOY,
+            bgcolor=GOLD,
+            foreground_color="#0F172A",
+            tooltip="FinansKoç Asistan Botu ile Sohbet Et",
+            on_click=open_assistant_chat_modal
+        )
+    except Exception:
+        pass
+
     # Alt Navigasyon Çubuğu (Bottom Navigation Bar)
     page.navigation_bar = ft.NavigationBar(
         selected_index=0,
         bgcolor="#0F172A",
-        indicator_color=PRIMARY,
+        indicator_color=GOLD,
         on_change=on_navigation_change,
         destinations=[
             NavDestination(icon=Icons.DASHBOARD_OUTLINED, selected_icon=Icons.DASHBOARD, label="Panel"),
@@ -2498,46 +6359,199 @@ def main(page: ft.Page):
             NavDestination(icon=Icons.CALENDAR_MONTH_OUTLINED, selected_icon=Icons.CALENDAR_MONTH, label="Abonelik"),
             NavDestination(icon=Icons.HANDSHAKE_OUTLINED, selected_icon=Icons.HANDSHAKE, label="Bölüşüm"),
             NavDestination(icon=Icons.SAVINGS_OUTLINED, selected_icon=Icons.SAVINGS, label="Birikim"),
+            NavDestination(icon=Icons.SMART_TOY_OUTLINED, selected_icon=Icons.SMART_TOY, label="Asistan"),
         ]
     )
+
+    # MOBİL (ANDROID APK / WEB) GERÇEK KAMERA & PDF KÖPRÜSÜ (Overlay'e FilePicker eklemeden %100 uyumlu)
+    def _start_camera_and_pdf_bridge():
+        import http.server
+        import json
+        import base64
+        import tempfile
+
+        HTML_PAGE = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FinansKoç • Gerçek Kamera & PDF Yükleyici</title>
+<style>
+  body { background:#0F172A; color:#F8FAFC; font-family:system-ui,sans-serif; padding:20px; text-align:center; }
+  .card { background:#1E293B; border:1px solid #334155; border-radius:16px; padding:22px; max-width:420px; margin:16px auto; }
+  .btn { display:block; width:100%; box-sizing:border-box; padding:14px; margin-top:12px; border-radius:12px; border:none; font-size:15px; font-weight:bold; color:white; cursor:pointer; }
+  .btn-cam { background:#4F46E5; }
+  .btn-pdf { background:#10B981; }
+  #status { margin-top:14px; font-size:14px; color:#A7F3D0; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin-top:0">📸 Gerçek Kamera Fiş OCR</h2>
+    <p style="color:#94A3B8;font-size:13px">Kameranızla fiş çekin veya galeriden seçin; tutar ve işyeri otomatik okunup FinansKoç'a aktarılır.</p>
+    <input type="file" id="camInput" accept="image/*" capture="environment" style="display:none" onchange="uploadFile(this, 'receipt')">
+    <input type="file" id="galInput" accept="image/*,.pdf" style="display:none" onchange="uploadFile(this, 'receipt')">
+    <button class="btn btn-cam" onclick="document.getElementById('camInput').click()">📷 Kamerayı Aç & Fiş Çek</button>
+    <button class="btn" style="background:#334155" onclick="document.getElementById('galInput').click()">🖼️ Galeriden Fiş / PDF Seç</button>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">📄 PDF Banka Ekstresi Yükle</h2>
+    <p style="color:#94A3B8;font-size:13px">Banka veya kredi kartı ekstrenizi (.pdf, .csv, .txt) seçin; gelir ve gider kalemleri otomatik ayrıştırılır.</p>
+    <input type="file" id="pdfInput" accept=".pdf,.csv,.txt,application/pdf,text/csv,text/plain" style="display:none" onchange="uploadFile(this, 'statement')">
+    <button class="btn btn-pdf" onclick="document.getElementById('pdfInput').click()">📂 PDF / CSV Ekstre Dosyası Seç</button>
+  </div>
+  <div id="status"></div>
+<script>
+function uploadFile(input, mode) {
+  if (!input.files || !input.files[0]) return;
+  const file = input.files[0];
+  const st = document.getElementById('status');
+  st.innerText = '⏳ ' + file.name + ' okunuyor, lütfen bekleyin...';
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    const b64 = e.target.result.split(',')[1];
+    fetch('/api/upload', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({filename: file.name, mode: mode, data: b64})
+    }).then(r => r.json()).then(res => {
+      st.innerText = '✅ ' + (res.message || 'Aktarıldı!') + '\n\n👉 Şimdi FinansKoç uygulamasına geri dönün; okunan tutar formda olacak.';
+    }).catch(err => {
+      st.innerText = '❌ Hata: ' + err;
+    });
+  };
+  reader.readAsDataURL(file);
+}
+window.onload = function() {
+  if (window.location.pathname === '/camera') {
+    setTimeout(() => document.getElementById('camInput').click(), 300);
+  } else if (window.location.pathname === '/statement') {
+    setTimeout(() => document.getElementById('pdfInput').click(), 300);
+  }
+};
+</script>
+</body>
+</html>"""
+
+        class BridgeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(HTML_PAGE.encode("utf-8"))
+
+            def do_POST(self):
+                if self.path == "/api/upload":
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        body = json.loads(self.rfile.read(length).decode("utf-8"))
+                        fname = os.path.basename(body.get("filename") or "dosya.pdf")
+                        mode = body.get("mode") or "receipt"
+                        raw_bytes = base64.b64decode(body.get("data") or "")
+                        tmp_dir = tempfile.gettempdir()
+                        save_path = os.path.join(tmp_dir, fname)
+                        with open(save_path, "wb") as wf:
+                            wf.write(raw_bytes)
+                        if mode == "statement":
+                            process_statement_file_path(save_path)
+                        else:
+                            process_receipt_file_path(save_path)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": True, "message": f"'{fname}' FinansKoç'a aktarıldı ve analiz ediliyor!"}).encode("utf-8"))
+                        return
+                    except Exception as ex:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "message": str(ex)}).encode("utf-8"))
+                        return
+                self.send_response(404)
+                self.end_headers()
+
+        try:
+            srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8551), BridgeHandler)
+            srv.serve_forever()
+        except Exception:
+            pass
+
+    import threading
+    threading.Thread(target=_start_camera_and_pdf_bridge, daemon=True).start()
 
     render_current_view()
     page.add(main_content_area)
 
 if __name__ == "__main__":
     import sys
-    import socket
-    import webbrowser
 
-    is_web = "--web" in sys.argv
-    if is_web:
+    if os.environ.get("FLET_PLATFORM") in ("android", "ios"):
+        if hasattr(ft, "app"):
+            ft.app(target=main)
+        elif hasattr(ft, "run"):
+            ft.run(main)
+        else:
+            import flet.app
+            flet.app.run(main)
+    else:
+        import socket
+        import threading
+        import webbrowser
+
         try:
             local_ip = socket.gethostbyname(socket.gethostname())
         except Exception:
             local_ip = "127.0.0.1"
-        print("\n" + "="*50)
-        print("  🚀 FINANS KOÇU WEB SUNUCUSU BAŞLATILDI!")
-        print(f"  📱 Telefonunuzdan (aynı Wi-Fi):")
-        print(f"     http://{local_ip}:8550")
-        print(f"  💻 Bilgisayardan:")
-        print(f"     http://localhost:8550")
-        print("="*50 + "\n")
-        try:
-            webbrowser.open("http://localhost:8550")
-        except Exception:
-            pass
-        
-        try:
-            import uvicorn
-            app_asgi = ft.run(main, export_asgi_app=True)
-            uvicorn.run(app_asgi, host="0.0.0.0", port=8550)
-        except Exception:
-            ft.run(main, host="0.0.0.0", port=8550, view=None)
-    else:
-        if hasattr(ft, "run"):
-            ft.run(main)
-        elif hasattr(ft, "app"):
-            ft.app(target=main)
+
+        is_web = "--web" in sys.argv
+        if is_web:
+            print("\n" + "="*50)
+            print("  🚀 FINANS KOÇU WEB SUNUCUSU BAŞLATILDI!")
+            print(f"  📱 Telefonunuzdan (aynı Wi-Fi):")
+            print(f"     http://{local_ip}:8550")
+            print(f"  💻 Bilgisayardan:")
+            print(f"     http://localhost:8550")
+            print("="*50 + "\n")
+            try:
+                webbrowser.open("http://localhost:8550")
+            except Exception:
+                pass
+            
+            try:
+                import uvicorn
+                app_asgi = ft.run(main, export_asgi_app=True)
+                uvicorn.run(app_asgi, host="0.0.0.0", port=8550)
+            except Exception:
+                ft.run(main, host="0.0.0.0", port=8550, view=None)
         else:
-            import flet.app
-            flet.app.run(main)
+            # Masaüstü penceresi açılırken aynı anda arka planda 8550 portunda mobil web sunucusunu da başlat
+            def _start_bg_mobile_server():
+                try:
+                    import uvicorn
+                    app_asgi = ft.run(main, export_asgi_app=True)
+                    print("\n" + "="*50)
+                    print("  📱 MOBİL WEB SUNUCUSU ARKA PLANDA AKTİF!")
+                    print(f"  👉 Telefonunuzdan girmek için: http://{local_ip}:8550")
+                    print("="*50 + "\n")
+                    uvicorn.run(app_asgi, host="0.0.0.0", port=8550, log_level="error")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_start_bg_mobile_server, daemon=True).start()
+
+            _assets_path = os.path.join(_SCRIPT_DIR, "assets") if os.path.isdir(os.path.join(_SCRIPT_DIR, "assets")) else _SCRIPT_DIR
+            if hasattr(ft, "run"):
+                try:
+                    ft.run(main, assets_dir=_assets_path)
+                except Exception:
+                    ft.run(main)
+            elif hasattr(ft, "app"):
+                try:
+                    ft.app(target=main, assets_dir=_assets_path)
+                except Exception:
+                    ft.app(target=main)
+            else:
+                import flet.app
+                flet.app.run(main)
