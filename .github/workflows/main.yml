@@ -21,10 +21,29 @@ jobs:
       - name: Flet ve APK Araclarini Yukle
         run: |
           python -m pip install --upgrade pip
-          pip install "flet[all]==0.28.3"
+          pip install "flet[all]==0.28.3" pillow pypdf cryptography
 
-      - name: Proje Yapilandirmasini Hazirla
+      - name: Simge (icon.png) ve Proje Yapilandirmasini Hazirla
         run: |
+          python - << 'PYEOF'
+          import os
+          from PIL import Image
+          os.makedirs("assets", exist_ok=True)
+          src_icon = None
+          for candidate in ["icon.png", "image_4.png", "icon.png.jfif", "image_4.png.jfif"]:
+              if os.path.exists(candidate):
+                  src_icon = candidate
+                  break
+          if src_icon:
+              img = Image.open(src_icon).convert("RGBA")
+              side = min(img.width, img.height)
+              left = (img.width - side) // 2
+              top = (img.height - side) // 2
+              img = img.crop((left, top, left + side, top + side)).resize((512, 512), Image.Resampling.LANCZOS)
+              img.save("icon.png", "PNG")
+              img.save("assets/icon.png", "PNG")
+              print("Prepared 512x512 icon.png and assets/icon.png")
+          PYEOF
           cat << 'EOF' > pyproject.toml
           [project]
           name = "finanskoc"
@@ -32,7 +51,10 @@ jobs:
           description = "Akilli Mobil Butce ve Finans Kocu"
           requires-python = ">=3.9"
           dependencies = [
-              "flet==0.28.3"
+              "flet==0.28.3",
+              "pypdf",
+              "pillow",
+              "cryptography"
           ]
 
           [tool.flet]
@@ -43,8 +65,22 @@ jobs:
 
           [tool.flet.app]
           path = "."
+          exclude = [".git", ".github", "build", "apk_uret.yml", "FinansKoc.apk", "icon.png.jfif"]
+
+          [tool.flet.android]
+          icon = "icon.png"
+
+          [tool.flet.ios]
+          icon = "icon.png"
+
+          [tool.flet.android.permission]
+          "android.permission.CAMERA" = true
+          "android.permission.READ_EXTERNAL_STORAGE" = true
+          "android.permission.WRITE_EXTERNAL_STORAGE" = true
+          "android.permission.READ_MEDIA_IMAGES" = true
+          "android.permission.INTERNET" = true
           EOF
-          echo "flet==0.28.3" > requirements.txt
+          printf "flet==0.28.3\npypdf\npillow\ncryptography\n" > requirements.txt
 
       - name: Android APK Olustur
         run: |
