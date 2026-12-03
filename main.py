@@ -914,7 +914,8 @@ def main(page: ft.Page):
                          "burger king", "pizza", "dominos", "yemek", "yemeksepeti", "getir", "getir yemek", "trendyol yemek",
                          "trendyol go", "lokanta", "kebap", "kebab", "doner", "durum", "pastane", "pastanesi", "simit",
                          "mcdonald", "mcdonalds", "kfc", "popeyes", "tavuk dunyasi", "baklava", "kunefe", "kahvaltı",
-                         "kahvalti", "mantici", "pideci", "pide", "cigkofte", "kofte", "espresso lab", "kahve dunyasi"]),
+                         "kahvalti", "mantici", "pideci", "pide", "cigkofte", "kofte", "espresso lab", "kahve dunyasi",
+                         "kantin", "kantini", "otomat", "bufe", "sekerleme", "lokantasi", "cafe", "kafeterya", "yemekhane"]),
         ("Ulaşım / Akaryakıt", ["shell", "opet", "bp", "petrol", "petrol ofisi", "totalenergies", "aytemiz", "akaryakit",
                                 "benzin", "motorin", "lpg", "otobus", "metro", "tramvay", "kayseray", "kentkart", "taksi",
                                 "uber", "bitaksi", "marti", "hop", "binbin", "bilet", "obilet", "ulasim", "otopark",
@@ -924,11 +925,11 @@ def main(page: ft.Page):
                                   "dogalgaz", "kayserigaz", "igdas", "internet", "turkcell", "vodafone", "turk telekom",
                                   "telekom", "superonline", "turknet", "netflix", "spotify", "youtube", "youtube premium",
                                   "apple.com", "icloud", "google one", "disney", "amazon prime", "prime video", "exxen",
-                                  "blutv", "tabii", "chatgpt", "openai", "claude", "anthropic", "aidat", "kira", "sigorta"]),
+                                  "blutv", "tabii", "chatgpt", "openai", "claude", "anthropic", "aidat", "kira", "sigorta", "applecombill", "apple.com/bill"]),
         ("Alışveriş & Giyim", ["teknosa", "mediamarkt", "media markt", "vatan", "vatan bilgisayar", "zara", "lcw",
                                "lc waikiki", "defacto", "boyner", "giyim", "magaza", "magazasi", "trendyol", "hepsiburada",
                                "amazon", "n11", "ciceksepeti", "koton", "mavi", "ikea", "english home", "flo",
-                               "decathlon", "watsons", "gratis", "rossmann", "pazarama", "temu", "aliexpress", "kitap",
+                               "decathlon", "watsons", "gratis", "rossmann", "pazarama", "temu", "aliexpress", "kitap", "avm", "a.v.m",
                                "d&r", "idefix", "bershka", "pull&bear", "h&m"]),
         ("Eğlence", ["sinema", "cinemaximum", "paribu cineverse", "oyun", "steam", "steamgames", "steampowered", "playstation", "epic games",
                      "konser", "eglence", "tiyatro", "biletix", "passo", "bowling", "lunapark"]),
@@ -1000,7 +1001,7 @@ def main(page: ft.Page):
     # taranmış PDF sayfalarını Windows.Data.Pdf ile görüntüye çevirip okur ve kelimeleri
     # konumlarına göre satırlara dizer ("TOPLAM" ile "*411,15" aynı satırda kalır).
     _WIN_OCR_PS = r'''
-param([string]$InputPath, [string]$Password = "", [int]$MaxPages = 6)
+param([string]$InputPath, [string]$Password = "", [int]$MaxPages = 6, [switch]$Words)
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -1035,7 +1036,21 @@ function Get-Bitmap($stream) {
     Await ($dec.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied, $tr, [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation, [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
 }
 
+$script:PageNo = 0
+function Write-Words($res) {
+    # Tablo okuma için: sayfa, satır no, sol, üst, genişlik, yükseklik, kelime (tam sayı; bölge ayarından bağımsız)
+    $li = 0
+    foreach ($ln in $res.Lines) {
+        $li++
+        foreach ($w in $ln.Words) {
+            $r = $w.BoundingRect
+            "{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}" -f $script:PageNo, $li, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height, $w.Text
+        }
+    }
+}
+
 function Write-Rows($res) {
+    if ($Words) { Write-Words $res; return }
     # Fotoğraf eğikse eğimi kelime konumlarından ölç (geniş satırların medyan eğimi) ve düzelt
     $slopes = @()
     foreach ($ln in $res.Lines) {
@@ -1078,6 +1093,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         $opt.DestinationWidth = [uint32]2200
         AwaitAction ($pg.RenderToStreamAsync($ms, $opt))
         $bmp = Get-Bitmap $ms
+        $script:PageNo = $i
         Write-Rows (Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]))
         $pg.Dispose()
     }
@@ -1089,7 +1105,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
 '''
     _win_ocr_script = {"path": None}
 
-    def _windows_ocr(file_path: str, password: str = "", timeout: int = 60) -> str:
+    def _windows_ocr(file_path: str, password: str = "", timeout: int = 60, words: bool = False) -> str:
         """Windows 10/11 yerleşik Türkçe OCR — tamamen çevrimdışı. Windows dışında boş döner."""
         if os.name != "nt" or not file_path or not os.path.exists(file_path):
             return ""
@@ -1098,13 +1114,15 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             import tempfile
             sp = _win_ocr_script["path"]
             if not sp or not os.path.exists(sp):
-                sp = os.path.join(tempfile.gettempdir(), "finanskoc_win_ocr_v2.ps1")
+                sp = os.path.join(tempfile.gettempdir(), "finanskoc_win_ocr_v3.ps1")
                 with open(sp, "w", encoding="utf-8-sig") as tf:
                     tf.write(_WIN_OCR_PS)
                 _win_ocr_script["path"] = sp
             args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", sp, os.path.abspath(file_path)]
             if password:
                 args += ["-Password", password]
+            if words:
+                args += ["-Words", "-MaxPages", "15"]
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             res = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="ignore",
                                  timeout=timeout, creationflags=flags)
@@ -1248,7 +1266,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             _ocr_meta["engine"] = "Çevrimdışı OCR"
         return offline or ""
 
-    def extract_text_from_pdf_file(pdf_path: str, password: str = "", layout: bool = False) -> str:
+    def extract_text_from_pdf_file(pdf_path: str, password: str = "", layout: bool = False, allow_ocr: bool = True) -> str:
         """
         Gerçek PDF'den (banka ekstresi, hesap dökümü, e-fatura/e-arşiv) metin çıkarır.
         1) pypdf metin katmanı (şifreli PDF'lerde verilen parola ile açar)
@@ -1302,6 +1320,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             _ocr_meta["engine"] = "PDF metni"
             return full_text
 
+        if not allow_ocr:
+            return full_text
         # Taranmış (resim tabanlı) PDF
         ocr_txt = _normalize_ocr_text(_windows_ocr(pdf_path, password=password, timeout=120))
         if ocr_txt:
@@ -1427,6 +1447,469 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             "date": detected_date,
             "category": category
         }
+
+    # --- TARANMIŞ EKSTRE TABLOSU OKUYUCU (sütun konumlu + bakiye zinciriyle doğrulama) ---
+    # OCR kelimelerini koordinatlarıyla alır; "Tarih / Açıklama / Tutar / Bakiye" başlığından sütunları bulur,
+    # iki satırlı açıklamaları doğru işleme bağlar ve her tutarı ardışık bakiye farkıyla doğrular.
+    # (Örn. OCR "-220,00"ı "-220:00", "43.275,38"i "43.275738" okusa bile doğru değer bulunur.)
+    _DATE_TOKEN_RE = _re_mod.compile(r"^(\d{2})[./\-](\d{2})[./\-](20\d{2})$")
+
+    def _money_candidates(tok: str):
+        """OCR'dan gelen bir para metni için olası değerler: [(değer, maliyet)]. İşaret ayrı döner."""
+        t = (tok or "").replace("₺", "").replace("TL", "").replace(" ", "").strip()
+        t = _re_mod.sub(r"^[_~—–]+", "-", t)  # OCR eksi işaretini "_" / "~" okuyabiliyor
+        sign = -1 if (t.startswith("-") or t.endswith("-")) else 1
+        core = t.strip("+-")
+        digits = _re_mod.sub(r"\D", "", core)
+        if not digits or len(digits) > 12:
+            return sign, []
+        cands = {}
+
+        def add(v, c):
+            if v is not None and v >= 0 and (v not in cands or c < cands[v]):
+                cands[v] = c
+
+        # A) sondan 3. karakter ondalık ayracı (",", "." ya da OCR hatası ":" ";" "'")
+        if len(core) >= 4 and core[-3] in ",.:;'" and core[-2:].isdigit():
+            ip = _re_mod.sub(r"\D", "", core[:-3])
+            if ip or core[:-3] == "":
+                add(int(ip or "0") + int(core[-2:]) / 100.0, 0.0 if core[-3] == "," else 0.15)
+        # B) virgül bir rakam olarak okunmuş ("43.275738" → 43.275,38)
+        if len(digits) >= 4:
+            add(int(digits[:-3]) + int(digits[-2:]) / 100.0, 0.6)
+        # C) ondalık ayracı hiç okunmamış ("22000" → 220,00)
+        if len(digits) >= 3:
+            add(int(digits) / 100.0, 0.7)
+        # D) kuruşsuz tam sayı ("2.000")
+        add(float(int(digits)), 0.8)
+        return sign, sorted(cands.items(), key=lambda kv: kv[1])
+
+    def _looks_money(tok: str, loose: bool = False) -> bool:
+        t = _re_mod.sub(r"^[_~—–]+", "-", (tok or "").strip())
+        if _re_mod.match(r"^[+\-]?\d[\d.,:;']*\d-?$", t) and any(ch in t for ch in ".,:;'"):
+            return True
+        if _re_mod.match(r"^[+\-]\d{2,}$", t):
+            return True
+        # Tutar/Bakiye sütununda ayraçsız okunmuş değerler ("40290" = 402,90) de aday sayılır
+        return loose and bool(_re_mod.match(r"^[+\-]?\d{3,10}$", t))
+
+    def _clean_statement_desc(text: str, owner_tokens=()) -> str:
+        """Banka dökümü açıklamasından okunur başlık: 'POS ALIŞVERİŞ KART NO: 5124 **** İŞYERİ: SARPET GIDA MUTABAKAT: 123' → 'Sarpet Gıda'."""
+        import difflib
+        toks = (text or "").split()
+        if not toks:
+            return ""
+        ft = [_fold_tr(t).strip(":;.,()-") for t in toks]
+        # Para transferi: "RAMAZAN KILIÇ Ziraat Mobil Havale" → "Ramazan Kılıç (Havale)"
+        kinds = [("havale", "Havale"), ("fast", "FAST"), ("eft", "EFT")]
+        kind = next((lbl for key, lbl in kinds if any(f == key or f.startswith(key) for f in ft)), None)
+        is_pos = any(f.startswith("isyer") or f in ("pos", "alisveris") for f in ft)
+        if kind and not is_pos:
+            stop = {"ziraat", "mobil", "havale", "fast", "eft", "giden", "gelen", "tarafindan", "gonderilen",
+                    "aktarilan", "islemi", "islem", "referansli", "komisyonu", "tahsilati", "bankasi", "as", "a.s"}
+            owner = {_fold_tr(o) for o in owner_tokens}
+            name = []
+            for t, f in zip(toks, ft):
+                if f in stop or any(difflib.SequenceMatcher(None, f, w).ratio() >= 0.75 for w in ("ziraat", "mobil", "havale", "tarafindan", "gonderilen")):
+                    if name:
+                        break
+                    continue
+                if (not _re_mod.match(r"^[a-z]{2,}$", f) or any(difflib.SequenceMatcher(None, f, o).ratio() >= 0.8 for o in owner)
+                        or (f.endswith("aat") and len(f) <= 6) or f.startswith("gond") or f.startswith("mob")):
+                    continue
+                if f not in (_fold_tr(x) for x in name):
+                    name.append(t)
+                if len(name) >= 3:
+                    break
+            if any(f.startswith("komisyon") for f in ft):
+                return "Havale / EFT komisyonu"
+            if name:
+                nm = _clean_store_name(" ".join(name).upper())
+                return f"{nm} ({kind})"
+            if any(f.startswith("komisyon") for f in ft):
+                return "Havale komisyonu"
+        # İŞYERİ (OCR: "işYERfr", "işYERÜ", "İŞYERt" ...) sonrası = işyeri adı
+        idx = next((i for i, f in enumerate(ft) if f.startswith("isyer") or f.startswith("isyer") or difflib.SequenceMatcher(None, f[:6], "isyeri").ratio() >= 0.8), None)
+        if idx is not None and idx + 1 < len(toks):
+            toks, ft = toks[idx + 1:], ft[idx + 1:]
+        boiler = {"pos", "alisveris", "yurtici", "sanal", "kart", "no", "nu", "mutabakat", "isyeri", "ziraat", "mobil",
+                  "islemi", "tarafindan", "referansli", "tutari", "provizyon"}
+        out = []
+        skip_num = False
+        for t, f in zip(toks, ft):
+            if f in ("mutabakat", "provizyon"):
+                skip_num = True
+                continue
+            if skip_num and _re_mod.match(r"^[\d:;.\-]+$", f):
+                skip_num = False
+                continue
+            skip_num = False
+            if _re_mod.match(r"^[\d*.\-:;]+$", f) or not f:      # kart no parçaları, fiş/mutabakat numaraları
+                continue
+            if f in boiler or any(difflib.SequenceMatcher(None, f, b).ratio() >= 0.8 for b in ("ziraat", "mobil", "alisveris", "yurtici", "mutabakat")):
+                continue
+            out.append(t.strip(":;,"))
+        title = " ".join(out).strip(" :-*.,") or " ".join(toks)
+        if title.isupper() or sum(1 for c in title if c.isupper()) > len(title) * 0.6:
+            title = _clean_store_name(title.upper())
+        return title[:60]
+
+    def parse_statement_table_words(words):
+        """
+        words: [(sayfa, satır_no, x, y, w, h, metin)] — Windows OCR veya OCR.space kelime kutuları.
+        Dönüş: {"lines": [...], "closing_balance": float|None, "checked": n, "total": n} ya da None (tablo bulunamazsa).
+        """
+        if not words:
+            return None
+        pages = {}
+        for wd in words:
+            pages.setdefault(wd[0], []).append(wd)
+
+        # 1) Her sayfayı satır eğimine göre düzelt (satır içindeki ilk/son kelimeden medyan eğim)
+        def deskew(ws):
+            by_line = {}
+            for wd in ws:
+                by_line.setdefault(wd[1], []).append(wd)
+            slopes = []
+            for lw in by_line.values():
+                if len(lw) >= 2:
+                    lw = sorted(lw, key=lambda w: w[2])
+                    f, l = lw[0], lw[-1]
+                    dx = (l[2] + l[4] / 2) - (f[2] + f[4] / 2)
+                    if dx > 3 * max(1, f[5]):
+                        slopes.append(((l[3] + l[5] / 2) - (f[3] + f[5] / 2)) / dx)
+            k = sorted(slopes)[len(slopes) // 2] if slopes else 0.0
+            if abs(k) > 0.35:
+                k = 0.0
+            return [{"x": w[2], "cx": w[2] + w[4] / 2, "y": (w[3] + w[5] / 2) - (w[2] + w[4] / 2) * k,
+                     "w": w[4], "h": max(1, w[5]), "t": w[6], "ln": (w[0], w[1])} for w in ws]
+
+        # 2) Sütun başlığı: Tarih + Açıklama + Tutar (+ Bakiye)
+        cols = None
+        rows = []
+        owner_tokens = []
+        for pno in sorted(pages):
+            ws = deskew(pages[pno])
+            if not owner_tokens:
+                say = next((w for w in ws if _fold_tr(w["t"]).strip(":") in ("sayin", "sayn", "sayim", "musteri")), None)
+                if say:
+                    owner_tokens = [w["t"] for w in sorted(ws, key=lambda w: w["x"])
+                                    if abs(w["y"] - say["y"]) < say["h"] * 0.7 and w["x"] > say["x"] and _re_mod.match(r"^[A-ZÇĞİÖŞÜ]{2,}$", w["t"])][:4]
+            hdr = {}
+            for w in ws:
+                ft = _fold_tr(w["t"]).strip(":.")
+                if ft in ("tarih", "fis", "aciklama", "tutar", "bakiye", "borc", "alacak") and ft not in hdr:
+                    hdr[ft] = w
+            header_y = None
+            if "tarih" in hdr and "aciklama" in hdr and ("tutar" in hdr or "borc" in hdr):
+                ys = [hdr[k]["y"] for k in hdr]
+                if max(ys) - min(ys) < 2 * hdr["tarih"]["h"]:
+                    cols = {k: v["x"] for k, v in hdr.items()}
+                    header_y = max(ys)
+            if not cols:
+                continue
+            desc_x = cols["aciklama"]
+            amt_x = cols.get("tutar", cols.get("borc"))
+            bal_x = cols.get("bakiye")
+            body = [w for w in ws if header_y is None or w["y"] > header_y + w["h"] * 0.6]
+            # Satır çapası: tarih + fiş no sütunundaki kelime kümesi (OCR tarihi bozsa bile fiş no satırı belli eder)
+            left = sorted([w for w in body if w["x"] < desc_x - 10], key=lambda w: w["y"])
+            clusters = []
+            for w in left:
+                if clusters and abs(clusters[-1][-1]["y"] - w["y"]) <= w["h"] * 0.6:
+                    clusters[-1].append(w)
+                else:
+                    clusters.append([w])
+            fis_x = cols.get("fis")
+            anchors = []
+            for cl in clusters:
+                joined = "".join(w["t"] for w in cl)
+                if sum(ch.isdigit() for ch in joined) < 2:
+                    continue
+                date_part = "".join(w["t"] for w in sorted(cl, key=lambda w: w["x"]) if fis_x is None or w["x"] < fis_x - 15)
+                m = _DATE_TOKEN_RE.match(date_part.strip())
+                digs = _re_mod.sub(r"\D", "", date_part)
+                date_s = None
+                if m:
+                    date_s = date_part.strip()
+                elif len(digs) == 8:
+                    date_s = f"{digs[:2]}.{digs[2:4]}.{digs[4:]}"
+                anchors.append({"y": sum(w["y"] for w in cl) / len(cl), "h": max(w["h"] for w in cl), "date": date_s,
+                                "day": digs[:2] if len(digs) >= 2 else None, "members": cl})
+            if not anchors:
+                continue
+            gaps = [b["y"] - a["y"] for a, b in zip(anchors, anchors[1:]) if b["y"] - a["y"] > 0]
+            row_gap = sorted(gaps)[len(gaps) // 2] if gaps else anchors[0]["h"] * 3
+            anchor_words = set(id(w) for a in anchors for w in a["members"])
+            page_rows = [{"date": a["date"], "day": a["day"], "y": a["y"], "h": a["h"], "desc": [], "amt": [], "bal": []} for a in anchors]
+            money_left = desc_x + 0.6 * (amt_x - desc_x)
+            for w in body:
+                if id(w) in anchor_words:
+                    continue
+                r = min(page_rows, key=lambda pr: abs(pr["y"] - w["y"]))
+                dy = abs(r["y"] - w["y"])
+                if dy > max(row_gap * 0.75, w["h"] * 1.6):
+                    continue
+                same_line = dy <= max(w["h"], r.get("h", w["h"])) * 0.7
+                if bal_x is not None and w["x"] >= bal_x - 40:
+                    if same_line and _looks_money(w["t"], loose=True):
+                        r["bal"].append(w)
+                elif w["x"] >= money_left and (bal_x is None or w["x"] < bal_x - 40) and (_looks_money(w["t"], loose=True) or w["t"].strip() in ("-", "+", "_")):
+                    if same_line:
+                        r["amt"].append(w)
+                elif w["x"] >= desc_x - 25 and w["x"] < amt_x - 20:
+                    r["desc"].append(w)
+                # Fiş No sütunu (tarih ile açıklama arası) bilerek atlanır
+            for r in page_rows:
+                by_ln = {}
+                for w in r["desc"]:
+                    by_ln.setdefault(w["ln"], []).append(w)
+                ordered = sorted(by_ln.values(), key=lambda lw: sum(w["y"] for w in lw) / len(lw))
+                r["desc_text"] = " ".join(" ".join(w["t"] for w in sorted(lw, key=lambda w: w["x"])) for lw in ordered)
+                r["amt_text"] = "".join(w["t"] for w in sorted(r["amt"], key=lambda w: w["x"]))
+                r["bal_text"] = "".join(w["t"] for w in sorted(r["bal"], key=lambda w: w["x"]))
+            rows.extend(page_rows)
+
+        if len(rows) < 2:
+            return None
+        for i, r in enumerate(rows):
+            if r["date"] and _DATE_TOKEN_RE.match(r["date"]):
+                try:
+                    m = _DATE_TOKEN_RE.match(r["date"])
+                    datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+                    continue
+                except ValueError:
+                    pass
+            nb = None
+            for j in sorted(range(len(rows)), key=lambda j: abs(j - i)):
+                if j != i and rows[j]["date"] and _DATE_TOKEN_RE.match(rows[j]["date"]):
+                    nb = rows[j]["date"]
+                    break
+            if nb is None:
+                r["date"] = None
+                continue
+            day = r.get("day")
+            try:
+                if day and 1 <= int(day) <= 31:
+                    cand = f"{int(day):02d}{nb[2:]}"
+                    m = _DATE_TOKEN_RE.match(cand)
+                    datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+                    r["date"] = cand
+                else:
+                    r["date"] = nb
+            except Exception:
+                r["date"] = nb
+        rows = [r for r in rows if r["date"] and (r["amt_text"] or r["bal_text"])]
+        if len(rows) < 2:
+            return None
+
+        def _d(s_):
+            m_ = _DATE_TOKEN_RE.match(s_)
+            return datetime.date(int(m_.group(3)), int(m_.group(2)), int(m_.group(1)))
+        try:
+            desc_order = _d(rows[0]["date"]) >= _d(rows[-1]["date"])
+            for i in range(1, len(rows) - 1):
+                a_, b_, c_ = _d(rows[i - 1]["date"]), _d(rows[i]["date"]), _d(rows[i + 1]["date"])
+                ok = (a_ >= b_ >= c_) if desc_order else (a_ <= b_ <= c_)
+                if not ok and ((a_ >= c_) if desc_order else (a_ <= c_)):
+                    rows[i]["date"] = rows[i - 1]["date"]
+        except Exception:
+            pass
+
+        # 3) Bakiye zinciri: tutar_i = bakiye_i − bir önceki (daha eski) işlemin bakiyesi
+        def ddate(s):
+            m = _DATE_TOKEN_RE.match(s)
+            return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        try:
+            newest_first = ddate(rows[0]["date"]) >= ddate(rows[-1]["date"])
+        except Exception:
+            newest_first = True
+        seq = rows if newest_first else list(reversed(rows))  # seq[i+1] her zaman daha eski
+
+        amt_c, bal_c = [], []
+        for r in seq:
+            s, c = _money_candidates(r["amt_text"])
+            opts = []
+            for v, cost in c:
+                opts.append((round(s * v, 2), cost))
+                opts.append((round(-s * v, 2), cost + 0.4))
+            amt_c.append(opts)
+            _s, bc = _money_candidates(r["bal_text"])
+            bal_c.append([(round(_s * v, 2), cost) for v, cost in bc] or [(None, 0.0)])
+
+        n = len(seq)
+        # Viterbi: durum = satırın bakiye adayı
+        best = [dict() for _ in range(n)]
+        for bi, (b, c) in enumerate(bal_c[n - 1]):
+            best[n - 1][bi] = (c, None)
+        for i in range(n - 2, -1, -1):
+            for bi, (b, c) in enumerate(bal_c[i]):
+                choice = None
+                for bj, (cost_j, _) in best[i + 1].items():
+                    b_old = bal_c[i + 1][bj][0]
+                    if b is None or b_old is None:
+                        trans = 1.0
+                    else:
+                        diff = round(b - b_old, 2)
+                        m = [ac for av, ac in amt_c[i] if abs(av - diff) < 0.006]
+                        trans = min(m) if m else 3.0
+                    tot = c + trans + cost_j
+                    if choice is None or tot < choice[0]:
+                        choice = (tot, bj)
+                best[i][bi] = choice
+        bi = min(best[0], key=lambda k: best[0][k][0])
+        path = []
+        for i in range(n):
+            path.append(bi)
+            bi = best[i][bi][1] if i < n - 1 else None
+
+        # 4) Satır tutarları (bakiye farkıyla eşleşen öncelikli) ve seçilen bakiyeler
+        amts, bals = [], []
+        for i in range(n):
+            b = bal_c[i][path[i]][0]
+            bals.append(b)
+            amt = None
+            if i < n - 1:
+                b_old = bal_c[i + 1][path[i + 1]][0]
+                if b is not None and b_old is not None:
+                    diff = round(b - b_old, 2)
+                    if any(abs(av - diff) < 0.006 for av, _ in amt_c[i]) or not amt_c[i]:
+                        amt = diff
+            if amt is None and amt_c[i]:
+                amt = min(amt_c[i], key=lambda kv: kv[1])[0]
+            amts.append(amt)
+
+        # 5) Onarım: bakiye zincirindeki tutarsızlıkları tek rakam hatası / bakiye hatası / eksik satır olarak çöz
+        def one_digit_apart(x, y):
+            a_, b_ = f"{abs(x):.2f}", f"{abs(y):.2f}"
+            return len(a_) == len(b_) and sum(1 for p, q in zip(a_, b_) if p != q) == 1
+        extra = {}
+
+        def seg_err(a, b):
+            seg_sum = sum(x for x in amts[a:b] if x is not None) + sum(extra.get(k, 0.0) for k in range(a, b))
+            return round((bals[a] - bals[b]) - seg_sum, 2)
+        for _it in range(len(seq) + 5):
+            known = [i for i in range(n) if bals[i] is not None]
+            pairs = list(zip(known, known[1:]))
+            bad = [(pi, a, b, seg_err(a, b)) for pi, (a, b) in enumerate(pairs) if abs(seg_err(a, b)) >= 0.006]
+            if not bad:
+                break
+            pi, a, b, err = bad[0]
+            if pi + 1 < len(pairs):
+                b2, c2 = pairs[pi + 1]
+                if abs(err + seg_err(b2, c2)) < 0.006:      # ortak bakiye yanlış okunmuş → düzelt
+                    bals[b] = round(bals[b] + err, 2)
+                    continue
+            k_fix = next((k for k in range(a, b) if amts[k] is not None and one_digit_apart(amts[k], amts[k] + err)), None)
+            if k_fix is not None:                           # tek rakamı yanlış okunmuş tutar
+                amts[k_fix] = round(amts[k_fix] + err, 2)
+                continue
+            extra[b - 1] = round(extra.get(b - 1, 0.0) + err, 2)   # OCR'ın görmediği satır
+
+        lines, checked = [], 0
+        known = [i for i in range(n) if bals[i] is not None]
+        ok_rows = set()
+        for a, b in zip(known, known[1:]):
+            seg_sum = round(sum(x for x in amts[a:b] if x is not None) + sum(extra.get(k, 0.0) for k in range(a, b)), 2)
+            if abs((bals[a] - bals[b]) - seg_sum) < 0.006:
+                ok_rows.update(range(a, b))
+        closing = next((bals[i] for i in range(n) if bals[i] is not None), None)
+
+        def fmt(v):
+            return ("+" if v > 0 else "-") + f"{abs(v):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        for i, r in enumerate(seq):
+            amt = amts[i]
+            r["amount"], r["bal_val"], r["verified"] = amt, bals[i], i in ok_rows
+            if amt is not None and abs(amt) >= 0.005:
+                checked += 1 if i in ok_rows else 0
+                title = _clean_statement_desc(r["desc_text"], owner_tokens) or "Banka işlemi"
+                lines.append(f"{r['date']} | {title} | {fmt(amt)}")
+            if i in extra and abs(extra[i]) >= 0.005:
+                lines.append(f"{r['date']} | Okunamayan işlem (bakiye farkı) | {fmt(extra[i])}")
+        if not newest_first:
+            lines.reverse()
+        return {"lines": lines, "closing_balance": closing, "checked": checked, "total": len(lines), "rows": seq}
+
+    # --- Kelime koordinatlı OCR (taranmış ekstre tabloları için) ---
+    def _parse_word_tsv(out: str):
+        words = []
+        for ln in (out or "").splitlines():
+            p_ = ln.split("\t")
+            if len(p_) >= 7:
+                try:
+                    words.append((int(p_[0]), int(p_[1]), int(p_[2]), int(p_[3]), int(p_[4]), int(p_[5]), "\t".join(p_[6:]).strip()))
+                except ValueError:
+                    pass
+        return words
+
+    def _ocr_space_words_from_image(img_path: str, page_no: int = 0):
+        """OCR.space kelime kutuları (telefon / Windows dışı). Fotoğraf önce ≤1 MB'a küçültülür."""
+        try:
+            import urllib.request, urllib.parse, base64, json
+            up = _shrink_image_for_upload(img_path)
+            with open(up, "rb") as f:
+                raw = f.read()
+            if not raw or len(raw) > 1024 * 1024:
+                return []
+            fields = {"apikey": "helloworld", "base64Image": f"data:image/jpeg;base64,{base64.b64encode(raw).decode('ascii')}",
+                      "language": "tur", "isOverlayRequired": "true", "isTable": "true", "scale": "true", "OCREngine": "2"}
+            req = urllib.request.Request("https://api.ocr.space/parse/image", data=urllib.parse.urlencode(fields).encode("utf-8"),
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            words = []
+            for pr in (res.get("ParsedResults") or []):
+                for li, ln in enumerate((pr.get("TextOverlay") or {}).get("Lines") or [], 1):
+                    for w in ln.get("Words") or []:
+                        try:
+                            words.append((page_no, li, int(w["Left"]), int(w["Top"]), int(w["Width"]), int(w["Height"]), str(w["WordText"])))
+                        except Exception:
+                            pass
+            return words
+        except Exception:
+            return []
+
+    def _pdf_page_images(pdf_path: str, password: str = ""):
+        """Taranmış PDF'in her sayfasındaki en büyük gömülü görseli geçici dosyaya çıkarır (pypdf ile, telefonda da çalışır)."""
+        out = []
+        try:
+            import pypdf, tempfile
+            reader = pypdf.PdfReader(pdf_path)
+            if reader.is_encrypted:
+                try:
+                    reader.decrypt(password or "")
+                except Exception:
+                    return []
+            for pno, pg in enumerate(reader.pages[:15]):
+                try:
+                    imgs = list(pg.images)
+                except Exception:
+                    imgs = []
+                if not imgs:
+                    continue
+                best = max(imgs, key=lambda im: len(im.data))
+                ext = os.path.splitext(best.name)[1] or ".jpg"
+                pth = os.path.join(tempfile.gettempdir(), f"finanskoc_sayfa_{pno}{ext}")
+                with open(pth, "wb") as wf:
+                    wf.write(best.data)
+                out.append((pno, pth))
+        except Exception:
+            pass
+        return out
+
+    def ocr_statement_words(pdf_path: str, password: str = ""):
+        """Taranmış ekstre için kelime+koordinat listesi: önce Windows çevrimdışı OCR, olmazsa sayfa sayfa OCR.space."""
+        if os.name == "nt":
+            w = _parse_word_tsv(_windows_ocr(pdf_path, password=password, timeout=300, words=True))
+            if w:
+                _ocr_meta["engine"] = "Çevrimdışı OCR (tablo)"
+                return w
+        words = []
+        for pno, img in _pdf_page_images(pdf_path, password):
+            words.extend(_ocr_space_words_from_image(img, pno))
+        if words:
+            _ocr_meta["engine"] = "Çevrimiçi OCR (tablo)"
+        return words
 
     # ==========================================
     # MODAL DİYALOGLARI
@@ -2731,6 +3214,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         prefix_icon=Icons.LOCK_OUTLINE,
     )
     _stmt_acc_types = {}
+    stmt_sync_balance = ft.Checkbox(value=True, visible=False, label="Hesap bakiyesini ekstredeki son bakiyeye eşitle")
 
     def _stmt_selected_is_cc() -> bool:
         return _stmt_acc_types.get(str(stmt_account_dropdown.value or "")) == "Kredi Kartı"
@@ -2922,6 +3406,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             f"{inc_cnt} Gelir (+{format_tl(inc_total)}) • "
             f"{exp_cnt} Gider (-{format_tl(exp_total)})"
         )
+        if parsed_statement_cache.get("table_note"):
+            stmt_summary_text.value += "\n" + parsed_statement_cache["table_note"]
+        cb_val = parsed_statement_cache.get("closing_balance")
+        stmt_sync_balance.visible = bool(cb_val is not None and not _stmt_selected_is_cc())
+        if stmt_sync_balance.visible:
+            stmt_sync_balance.label = f"Bakiyeyi ekstreye eşitle: {format_tl(cb_val, force_show=True)}"
         stmt_summary_text.color = ACCENT
 
         for idx, it in enumerate(items, 1):
@@ -2966,14 +3456,35 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             if ext == ".pdf":
                 pw = (stmt_password_input.value or "").strip()
                 is_cc = _stmt_selected_is_cc()
-                # İki okuma modu dene (tablo düzeni korunmuş / düz metin); daha çok işlem çıkaranı kullan
-                content = extract_text_from_pdf_file(f_path, password=pw, layout=True)
+                parsed_statement_cache["closing_balance"] = None
+                parsed_statement_cache["table_note"] = ""
+                # 1) Metin katmanı (OCR'sız): iki okuma modu dene, daha çok işlem çıkaranı kullan
+                content = extract_text_from_pdf_file(f_path, password=pw, layout=True, allow_ocr=False)
                 meta_first = dict(_ocr_meta)
                 if content and meta_first.get("engine") == "PDF metni":
-                    plain = extract_text_from_pdf_file(f_path, password=pw, layout=False)
+                    plain = extract_text_from_pdf_file(f_path, password=pw, layout=False, allow_ocr=False)
                     if plain and len(parse_statement_lines(plain, is_cc)) > len(parse_statement_lines(content, is_cc)):
                         content = plain
                 _ocr_meta.update(meta_first)
+                # 2) Taranmış (görsel) PDF: sütun konumlu tablo okuma + bakiye zinciri doğrulaması
+                if not (content and meta_first.get("engine") == "PDF metni") and not meta_first.get("locked"):
+                    stmt_summary_text.value = f"🔎 '{f_name}' taranmış bir PDF; tablo sütunlarıyla okunuyor (biraz sürebilir)..."
+                    page.update()
+                    tbl = None
+                    try:
+                        words = ocr_statement_words(f_path, pw)
+                        tbl = parse_statement_table_words(words) if words else None
+                    except Exception:
+                        tbl = None
+                    if tbl and len(tbl["lines"]) >= 2:
+                        content = "\n".join(tbl["lines"])
+                        parsed_statement_cache["closing_balance"] = tbl.get("closing_balance")
+                        parsed_statement_cache["table_note"] = (
+                            f"🔎 Taranmış tablo okundu: {tbl['total']} işlem, {tbl['checked']} tanesi banka bakiyesiyle birebir doğrulandı."
+                        )
+                    else:
+                        # 3) Son çare: satır satır OCR
+                        content = extract_text_from_pdf_file(f_path, password=pw, layout=False, allow_ocr=True)
                 if not content and _ocr_meta.get("locked"):
                     stmt_progress.visible = False
                     stmt_summary_text.color = WARNING
@@ -3063,6 +3574,9 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     def clear_statement_analyzer(e=None):
         stmt_text_input.value = ""
         parsed_statement_cache["items"] = []
+        parsed_statement_cache["closing_balance"] = None
+        parsed_statement_cache["table_note"] = ""
+        stmt_sync_balance.visible = False
         stmt_preview_column.controls.clear()
         stmt_summary_text.value = "📄 Lütfen bir PDF / CSV / TXT ekstre dosyası seçin veya hesap dökümü metninizi yapıştırın."
         stmt_summary_text.color = TEXT_MUTED
@@ -3092,15 +3606,18 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         is_cc = (acc["type"] == "Kredi Kartı")
         imported_count = 0
         skipped_dupes = 0
+        # Aynı ekstre ikinci kez yüklenirse bakiye iki kez düşmesin. Ancak ekstrede aynı gün aynı yerden yapılmış
+        # GERÇEK tekrar işlemler olabilir (örn. otomattan iki kez 25 ₺): bu yüzden yalnızca içe aktarmadan ÖNCE
+        # veritabanında var olan kayıtlar (adet sayılarak) atlanır.
+        from collections import Counter
+        cur.execute("SELECT date, title, ROUND(amount, 2), type FROM transactions WHERE account_id = ?", (acc_id,))
+        existing = Counter(tuple(r) for r in cur.fetchall())
         for it in items:
             amt = it["amount"]
             t_type = it["type"]
-            # Aynı ekstre ikinci kez yüklenirse bakiye iki kez düşmesin
-            cur.execute(
-                "SELECT 1 FROM transactions WHERE account_id = ? AND date = ? AND title = ? AND ABS(amount - ?) < 0.005 AND type = ? LIMIT 1",
-                (acc_id, it["date"], it["title"], amt, t_type)
-            )
-            if cur.fetchone():
+            key = (it["date"], it["title"], round(amt, 2), t_type)
+            if existing.get(key, 0) > 0:
+                existing[key] -= 1
                 skipped_dupes += 1
                 continue
             if is_cc:
@@ -3128,15 +3645,25 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             """, (acc_id, it["title"], amt, it["category"], it["date"], t_type, amt))
             imported_count += 1
 
+        cb_val = parsed_statement_cache.get("closing_balance")
+        synced = False
+        if not is_cc and cb_val is not None and stmt_sync_balance.visible and stmt_sync_balance.value:
+            cur.execute("UPDATE accounts SET balance = ? WHERE id = ?", (cb_val, acc_id))
+            synced = True
         conn.commit()
         conn.close()
 
         stmt_text_input.value = ""
         parsed_statement_cache["items"] = []
+        parsed_statement_cache["closing_balance"] = None
+        parsed_statement_cache["table_note"] = ""
+        stmt_sync_balance.visible = False
         stmt_preview_column.controls.clear()
         close_popup(statement_analyzer_dialog)
         render_current_view()
         dupe_note = f" ({skipped_dupes} kayıt zaten vardı, atlandı)" if skipped_dupes else ""
+        if synced:
+            dupe_note += f" • Hesap bakiyesi {format_tl(cb_val, force_show=True)} olarak eşitlendi"
         notify(f"🎉 Toplam {imported_count} adet ekstre kalemi ayrıştırılarak veritabanına işlendi!{dupe_note}", ACCENT)
         page.update()
 
@@ -3202,6 +3729,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 stmt_text_input,
                 Button("🔍 Gelir / Gider Kalemlerini Analiz Et", bgcolor="#334155", color="white", on_click=run_statement_analysis),
                 stmt_summary_text,
+                stmt_sync_balance,
                 stmt_preview_column,
             ], spacing=8, scroll=ft.ScrollMode.AUTO),
             width=370,
