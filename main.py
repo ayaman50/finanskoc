@@ -934,7 +934,7 @@ def main(page: ft.Page):
                      "konser", "eglence", "tiyatro", "biletix", "passo", "bowling", "lunapark"]),
     ]
     _CATEGORY_REGEX = [
-        (cat, _re_mod.compile(r"(?<![a-z0-9])(?:" + "|".join(_re_mod.escape(_fold_tr(k)) for k in sorted(keys, key=len, reverse=True)) + r")(?![a-z0-9])"))
+        (cat, _re_mod.compile(r"(?<![a-z0-9])(?:" + "|".join(_re_mod.escape(_fold_tr(k)) for k in sorted(keys, key=len, reverse=True)) + r")(?=[a-z]{0,5}(?![a-z0-9]))"))
         for cat, keys in _CATEGORY_RULES
     ]
 
@@ -3213,6 +3213,686 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         ]
     )
 
+    # ==========================================
+    # 5C. AYLIK RAPOR: KATEGORİ PASTA GRAFİĞİ, GEÇEN AYLA KARŞILAŞTIRMA, PDF / EXCEL'E AKTARMA
+    # ==========================================
+    REPORT_COLORS = ["#6366F1", "#10B981", "#F59E0B", "#EF4444", "#06B6D4", "#EC4899", "#8B5CF6", "#84CC16", "#F97316", "#64748B"]
+    report_state = {"ym": None}
+
+    def _ym_shift(ym: str, delta: int) -> str:
+        y, m = int(ym[:4]), int(ym[5:7])
+        m += delta
+        while m < 1:
+            m += 12
+            y -= 1
+        while m > 12:
+            m -= 12
+            y += 1
+        return f"{y:04d}-{m:02d}"
+
+    def _ym_label(ym: str) -> str:
+        return f"{TURKISH_MONTHS[int(ym[5:7])]} {ym[:4]}"
+
+    def _pct_change(cur_val: float, prev_val: float):
+        if prev_val <= 0:
+            return None
+        return (cur_val - prev_val) / prev_val * 100.0
+
+    def build_monthly_report(ym: str) -> dict:
+        """Seçilen ayın gelir/gider özeti, kategori dağılımı ve bir önceki ayla karşılaştırması (sadece gerçek kayıtlardan)."""
+        prev_ym = _ym_shift(ym, -1)
+        conn = get_db()
+        cur = conn.cursor()
+
+        def totals(month):
+            cur.execute("""
+                SELECT type, SUM(amount) AS t, COUNT(*) AS c FROM transactions
+                WHERE strftime('%Y-%m', date) = ? GROUP BY type
+            """, (month,))
+            out = {"Gelir": 0.0, "Gider": 0.0, "count": 0}
+            for r in cur.fetchall():
+                out[r["type"]] = float(r["t"] or 0.0)
+                out["count"] += int(r["c"] or 0)
+            return out
+
+        def cats(month):
+            cur.execute("""
+                SELECT category, SUM(amount) AS t, COUNT(*) AS c FROM transactions
+                WHERE type = 'Gider' AND strftime('%Y-%m', date) = ?
+                GROUP BY category ORDER BY t DESC
+            """, (month,))
+            return {r["category"]: (float(r["t"] or 0.0), int(r["c"] or 0)) for r in cur.fetchall()}
+
+        cur_tot, prev_tot = totals(ym), totals(prev_ym)
+        cur_cats, prev_cats = cats(ym), cats(prev_ym)
+
+        cur.execute("""
+            SELECT t.date, t.title, t.category, t.type, t.amount, COALESCE(a.name, '-') AS acc
+            FROM transactions t LEFT JOIN accounts a ON a.id = t.account_id
+            WHERE strftime('%Y-%m', t.date) = ?
+            ORDER BY t.date ASC, t.id ASC
+        """, (ym,))
+        tx = [dict(r) for r in cur.fetchall()]
+        conn.close()
+
+        exp_total = cur_tot["Gider"]
+        categories = []
+        for cat, (amt, cnt) in cur_cats.items():
+            p_amt = prev_cats.get(cat, (0.0, 0))[0]
+            categories.append({
+                "category": cat, "amount": amt, "count": cnt,
+                "pct": (amt / exp_total * 100.0) if exp_total > 0 else 0.0,
+                "prev": p_amt, "diff": amt - p_amt, "change": _pct_change(amt, p_amt),
+            })
+        # Geçen ay olup bu ay hiç harcanmayan kategoriler de karşılaştırmada görünsün
+        for cat, (p_amt, _c) in prev_cats.items():
+            if cat not in cur_cats:
+                categories.append({"category": cat, "amount": 0.0, "count": 0, "pct": 0.0,
+                                   "prev": p_amt, "diff": -p_amt, "change": -100.0})
+
+        y, m = int(ym[:4]), int(ym[5:7])
+        days_in_month = calendar.monthrange(y, m)[1]
+        today = get_active_date()
+        if (today.year, today.month) == (y, m):
+            elapsed = max(1, today.day)
+        elif datetime.date(y, m, 1) > today:
+            elapsed = 0
+        else:
+            elapsed = days_in_month
+
+        # Günlük ortalama: içinde bulunulan ayda sadece bugüne kadarki harcamalar (ileri tarihli taksitler hariç)
+        if (today.year, today.month) == (y, m):
+            spent_so_far = sum(t["amount"] for t in tx if t["type"] == "Gider" and t["date"] <= today.isoformat())
+        else:
+            spent_so_far = exp_total
+        top_expenses = sorted([t for t in tx if t["type"] == "Gider"], key=lambda t: t["amount"], reverse=True)[:5]
+        return {
+            "ym": ym, "label": _ym_label(ym), "prev_ym": prev_ym, "prev_label": _ym_label(prev_ym),
+            "income": cur_tot["Gelir"], "expense": exp_total, "net": cur_tot["Gelir"] - exp_total,
+            "prev_income": prev_tot["Gelir"], "prev_expense": prev_tot["Gider"],
+            "prev_net": prev_tot["Gelir"] - prev_tot["Gider"],
+            "income_change": _pct_change(cur_tot["Gelir"], prev_tot["Gelir"]),
+            "expense_change": _pct_change(exp_total, prev_tot["Gider"]),
+            "count": cur_tot["count"], "daily_avg": (spent_so_far / elapsed) if elapsed else 0.0,
+            "elapsed_days": elapsed, "days_in_month": days_in_month,
+            "categories": categories, "transactions": tx, "top_expenses": top_expenses,
+        }
+
+    # --- Pillow ile pasta (halka) grafiği: Flet sürümünden bağımsız (masaüstü 1.0 ve APK 0.28'de aynı çalışır) ---
+    def _find_font_path(bold=False):
+        cands = [
+            r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
+            "/system/fonts/Roboto-Bold.ttf" if bold else "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Bold.ttf" if bold else "/system/fonts/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+        for c in cands:
+            if os.path.exists(c):
+                return c
+        return None
+
+    def _pil_font(size, bold=False):
+        from PIL import ImageFont
+        fp = _find_font_path(bold)
+        if fp:
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+        try:
+            return ImageFont.load_default(size=size)
+        except Exception:
+            return ImageFont.load_default()
+
+    def _hex_rgb(h):
+        h = h.lstrip("#")
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+    def _render_pie_image(slices, center_title="", center_value="", size=520, bg=None, text_rgb=(248, 250, 252)):
+        """slices: [(etiket, tutar, '#renk')]. bg=None → şeffaf arka plan. 3x büyük çizip küçültür (yumuşak kenar)."""
+        from PIL import Image, ImageDraw
+        S = 3
+        if bg is None:
+            bg = (0, 0, 0, 0)
+            big = Image.new("RGBA", (size * S, size * S), bg)
+        else:
+            big = Image.new("RGB", (size * S, size * S), bg)
+        d = ImageDraw.Draw(big)
+        pad = 14 * S
+        box = [pad, pad, size * S - pad, size * S - pad]
+        total = sum(max(0.0, v) for _l, v, _c in slices)
+        if total <= 0:
+            d.ellipse(box, fill=(51, 65, 85))
+        else:
+            start = -90.0
+            for _lbl, val, col in slices:
+                if val <= 0:
+                    continue
+                ext = 360.0 * val / total
+                d.pieslice(box, start, start + ext, fill=_hex_rgb(col), outline=bg, width=4 * S)
+                start += ext
+        hole = int(size * S * 0.30)
+        c = size * S // 2
+        d.ellipse([c - hole, c - hole, c + hole, c + hole], fill=bg)
+        if center_title:
+            f1 = _pil_font(int(size * 0.052) * S)
+            w = d.textlength(center_title, font=f1)
+            d.text((c - w / 2, c - int(size * 0.075) * S), center_title, font=f1, fill=(148, 163, 184))
+        if center_value:
+            f2 = _pil_font(int(size * 0.064) * S, bold=True)
+            w = d.textlength(center_value, font=f2)
+            d.text((c - w / 2, c - int(size * 0.005) * S), center_value, font=f2, fill=text_rgb)
+        return big.resize((size, size), Image.LANCZOS)
+
+    def _pie_slices(rep, max_slices=7):
+        cats_ = [c for c in rep["categories"] if c["amount"] > 0]
+        slices = []
+        for i, c in enumerate(cats_[:max_slices]):
+            slices.append((c["category"], c["amount"], REPORT_COLORS[i % len(REPORT_COLORS)]))
+        rest = sum(c["amount"] for c in cats_[max_slices:])
+        if rest > 0:
+            slices.append(("Diğer kategoriler", rest, REPORT_COLORS[-1]))
+        return slices
+
+    def _image_control_from_pil(img, width=None, height=None):
+        import io
+        import base64
+        import inspect
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        data = buf.getvalue()
+        kw = {}
+        if width:
+            kw["width"] = width
+        if height:
+            kw["height"] = height
+        params = inspect.signature(ft.Image.__init__).parameters
+        if "src_base64" in params:  # Flet 0.x (APK)
+            return ft.Image(src_base64=base64.b64encode(data).decode("ascii"), **kw)
+        return ft.Image(src=data, **kw)  # Flet 1.0+
+
+    def _change_text(change, inverse=False):
+        """inverse=True: artış kötü (gider). Rengi buna göre seçer."""
+        if change is None:
+            return ft.Text("geçen ay veri yok", size=10.5, color=TEXT_MUTED)
+        up = change > 0
+        good = (not up) if inverse else up
+        col = ACCENT if good else DANGER
+        if abs(change) < 0.05:
+            col = TEXT_MUTED
+        arrow = "▲" if up else ("▼" if change < 0 else "•")
+        return ft.Text(f"{arrow} %{abs(change):.1f} geçen aya göre", size=10.5, color=col, weight=ft.FontWeight.W_500)
+
+    # --- Dışa aktarma: Excel (.xlsx, ek kütüphane gerekmez) ---
+    def _xlsx_bytes(sheets):
+        """sheets: [(ad, [satırlar], [sütun genişlikleri])]. Hücre: str / sayı / ('para', sayı) / ('baslik', str) / ('yuzde', sayı)."""
+        import io
+        import zipfile
+        from xml.sax.saxutils import escape
+
+        def col_name(i):
+            s = ""
+            i += 1
+            while i:
+                i, r = divmod(i - 1, 26)
+                s = chr(65 + r) + s
+            return s
+
+        styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                  '<numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00 &quot;₺&quot;"/>'
+                  '<numFmt numFmtId="165" formatCode="0.0&quot;%&quot;"/></numFmts>'
+                  '<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font>'
+                  '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+                  '<font><b/><sz val="14"/><name val="Calibri"/></font></fonts>'
+                  '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+                  '<fill><patternFill patternType="solid"><fgColor rgb="FF4F46E5"/><bgColor indexed="64"/></patternFill></fill></fills>'
+                  '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+                  '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+                  '<cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+                  '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+                  '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+                  '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+                  '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+                  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+
+        def cell_xml(ref, v):
+            style = 0
+            if isinstance(v, tuple):
+                kind, v = v
+                style = {"para": 1, "baslik": 2, "yuzde": 3, "buyuk": 4}.get(kind, 0)
+            if v is None or v == "":
+                return f'<c r="{ref}" s="{style}"/>' if style else ""
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return f'<c r="{ref}" s="{style}"><v>{round(float(v), 4)}</v></c>'
+            return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{escape(str(v))}</t></is></c>'
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            sheet_entries, rels, ctypes = [], [], []
+            for idx, (name, rows, widths) in enumerate(sheets, 1):
+                cols = "".join(f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>' for i, w in enumerate(widths or [], 1))
+                body = []
+                for r_i, row in enumerate(rows, 1):
+                    cells = "".join(cell_xml(f"{col_name(c_i)}{r_i}", v) for c_i, v in enumerate(row))
+                    body.append(f'<row r="{r_i}">{cells}</row>')
+                z.writestr(f"xl/worksheets/sheet{idx}.xml",
+                           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                           '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                           + (f"<cols>{cols}</cols>" if cols else "") + f'<sheetData>{"".join(body)}</sheetData></worksheet>')
+                safe = escape(name[:31])
+                sheet_entries.append(f'<sheet name="{safe}" sheetId="{idx}" r:id="rId{idx}"/>')
+                rels.append(f'<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>')
+                ctypes.append(f'<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
+            n = len(sheets)
+            rels.append(f'<Relationship Id="rId{n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>')
+            z.writestr("[Content_Types].xml",
+                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                       '<Default Extension="xml" ContentType="application/xml"/>'
+                       '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                       '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                       + "".join(ctypes) + '</Types>')
+            z.writestr("_rels/.rels",
+                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+            z.writestr("xl/workbook.xml",
+                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                       f'<sheets>{"".join(sheet_entries)}</sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels",
+                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + "".join(rels) + '</Relationships>')
+            z.writestr("xl/styles.xml", styles)
+        return buf.getvalue()
+
+    def build_report_xlsx(rep) -> bytes:
+        P = lambda v: ("para", v)
+        H = lambda v: ("baslik", v)
+        Y = lambda v: ("yuzde", v)
+        ozet = [
+            [("buyuk", f"FinansKoç Aylık Rapor — {rep['label']}")],
+            [f"Oluşturulma: {datetime.datetime.now().strftime('%d.%m.%Y %H:%M')}"],
+            [],
+            [H("Kalem"), H(rep["label"]), H(rep["prev_label"]), H("Fark"), H("Değişim %")],
+            ["Toplam Gelir", P(rep["income"]), P(rep["prev_income"]), P(rep["income"] - rep["prev_income"]),
+             Y(rep["income_change"]) if rep["income_change"] is not None else "-"],
+            ["Toplam Gider", P(rep["expense"]), P(rep["prev_expense"]), P(rep["expense"] - rep["prev_expense"]),
+             Y(rep["expense_change"]) if rep["expense_change"] is not None else "-"],
+            ["Net (Gelir - Gider)", P(rep["net"]), P(rep["prev_net"]), P(rep["net"] - rep["prev_net"]), ""],
+            [],
+            ["İşlem sayısı", rep["count"]],
+            ["Günlük ortalama harcama", P(rep["daily_avg"])],
+        ]
+        kat = [[H("Kategori"), H(rep["label"]), H("Pay %"), H(rep["prev_label"]), H("Fark"), H("Değişim %"), H("İşlem")]]
+        for c in rep["categories"]:
+            kat.append([c["category"], P(c["amount"]), Y(c["pct"]), P(c["prev"]), P(c["diff"]),
+                        Y(c["change"]) if c["change"] is not None else "yeni", c["count"]])
+        kat.append(["TOPLAM", P(rep["expense"]), Y(100.0 if rep["expense"] > 0 else 0.0), P(rep["prev_expense"]),
+                    P(rep["expense"] - rep["prev_expense"]), "", ""])
+        isl = [[H("Tarih"), H("Açıklama"), H("Kategori"), H("Tür"), H("Tutar"), H("Hesap")]]
+        for t in rep["transactions"]:
+            try:
+                d = datetime.date.fromisoformat(t["date"]).strftime("%d.%m.%Y")
+            except Exception:
+                d = t["date"]
+            isl.append([d, t["title"], t["category"], t["type"], P(t["amount"] if t["type"] == "Gelir" else -t["amount"]), t["acc"]])
+        return _xlsx_bytes([
+            ("Özet", ozet, [28, 18, 18, 16, 12]),
+            ("Kategoriler", kat, [26, 16, 9, 16, 14, 11, 8]),
+            ("İşlemler", isl, [12, 42, 22, 8, 15, 22]),
+        ])
+
+    # --- Dışa aktarma: PDF (Pillow ile A4 sayfa(lar) çizilir) ---
+    def build_report_pdf(rep) -> bytes:
+        import io
+        from PIL import Image, ImageDraw
+        W, Hh = 1240, 1754  # A4 @150 dpi
+        M = 80
+        white, ink, muted, line = (255, 255, 255), (15, 23, 42), (100, 116, 139), (226, 232, 240)
+        green, red, indigo = (5, 150, 105), (220, 38, 38), (79, 70, 229)
+        f_title, f_h, f_b, f_bb, f_s = _pil_font(46, True), _pil_font(30, True), _pil_font(24), _pil_font(24, True), _pil_font(20)
+        tl = lambda v: format_tl(v, force_show=True)
+        _keep = set("▲▼•—→←")
+
+        def clean(txt):
+            # PDF yazı tipinde olmayan emojileri (⚡, 📷 ...) çıkar
+            return "".join(ch for ch in str(txt) if ord(ch) < 0x2190 or ch in _keep).strip()
+        pages = []
+
+        def new_page():
+            im = Image.new("RGB", (W, Hh), white)
+            dd = ImageDraw.Draw(im)
+            dd.rectangle([0, 0, W, 14], fill=indigo)
+            dd.text((M, Hh - 60), f"FinansKoç • {rep['label']} raporu • sayfa {len(pages) + 1}", font=f_s, fill=muted)
+            pages.append(im)
+            return im, dd
+
+        def chg(v, inverse=False):
+            if v is None:
+                return "geçen ay veri yok", muted
+            good = (v <= 0) if inverse else (v >= 0)
+            return f"{'▲' if v > 0 else '▼'} %{abs(v):.1f}", (green if good else red)
+
+        im, d = new_page()
+        y = 60
+        d.text((M, y), "FinansKoç Aylık Rapor", font=f_title, fill=ink); y += 62
+        d.text((M, y), f"{rep['label']}  •  karşılaştırma: {rep['prev_label']}  •  oluşturulma {datetime.datetime.now().strftime('%d.%m.%Y %H:%M')}", font=f_s, fill=muted); y += 50
+
+        # Özet kutuları
+        bw = (W - 2 * M - 2 * 24) // 3
+        for i, (lbl, val, ch, inv) in enumerate([
+            ("Toplam Gelir", rep["income"], rep["income_change"], False),
+            ("Toplam Gider", rep["expense"], rep["expense_change"], True),
+            ("Net", rep["net"], None, False),
+        ]):
+            x0 = M + i * (bw + 24)
+            d.rounded_rectangle([x0, y, x0 + bw, y + 150], radius=18, fill=(248, 250, 252), outline=line, width=2)
+            d.text((x0 + 24, y + 20), lbl, font=f_b, fill=muted)
+            col = (green if val >= 0 else red) if lbl == "Net" else ink
+            d.text((x0 + 24, y + 56), tl(val), font=f_h, fill=col)
+            if lbl != "Net":
+                t, c = chg(ch, inv)
+                d.text((x0 + 24, y + 104), t, font=f_s, fill=c)
+            else:
+                d.text((x0 + 24, y + 104), f"geçen ay: {tl(rep['prev_net'])}", font=f_s, fill=muted)
+        y += 190
+
+        # Pasta grafiği + açıklama
+        d.text((M, y), "Kategorilere Göre Harcama Dağılımı", font=f_h, fill=ink); y += 54
+        slices = _pie_slices(rep)
+        pie = _render_pie_image(slices, "Toplam gider", tl(rep["expense"]), size=470, bg=white, text_rgb=ink)
+        im.paste(pie, (M - 10, y))
+        ly = y + 30
+        if not slices:
+            d.text((M + 500, ly), "Bu ay kayıtlı gider yok.", font=f_b, fill=muted)
+        for lbl, val, col in slices:
+            pct = (val / rep["expense"] * 100) if rep["expense"] else 0
+            d.rounded_rectangle([M + 500, ly + 4, M + 526, ly + 30], radius=6, fill=_hex_rgb(col))
+            d.text((M + 545, ly), clean(lbl)[:26], font=f_b, fill=ink)
+            right = f"{tl(val)}  (%{pct:.1f})"
+            d.text((W - M - d.textlength(right, font=f_b), ly), right, font=f_b, fill=ink)
+            ly += 52
+        y += 500
+
+        # Karşılaştırma tablosu
+        d.text((M, y), f"Geçen Ayla Karşılaştırma ({rep['prev_label']} → {rep['label']})", font=f_h, fill=ink); y += 52
+        cols_x = [M, M + 400, M + 640, M + 880]
+        hdr = ["Kategori", rep["label"], rep["prev_label"], "Değişim"]
+        d.rectangle([M, y, W - M, y + 44], fill=indigo)
+        for x, h in zip(cols_x, hdr):
+            d.text((x + 12, y + 9), h, font=f_bb, fill=white)
+        y += 52
+
+        def table_row(cells, colors):
+            nonlocal y, im, d
+            if y > Hh - 140:
+                im, d = new_page()
+                y = 60
+            for x, txt, col in zip(cols_x, cells, colors):
+                d.text((x + 12, y), txt, font=f_b, fill=col)
+            y += 40
+            d.line([M, y - 6, W - M, y - 6], fill=line, width=1)
+
+        for c in rep["categories"]:
+            t, col = chg(c["change"], inverse=True) if c["prev"] > 0 else ("yeni", muted)
+            table_row([clean(c["category"])[:24], tl(c["amount"]), tl(c["prev"]), t], [ink, ink, muted, col])
+        t, col = chg(rep["expense_change"], inverse=True)
+        table_row(["TOPLAM", tl(rep["expense"]), tl(rep["prev_expense"]), t], [ink, ink, muted, col])
+        y += 24
+
+        # En büyük harcamalar
+        if rep["top_expenses"]:
+            if y > Hh - 400:
+                im, d = new_page()
+                y = 60
+            d.text((M, y), "En Büyük 5 Harcama", font=f_h, fill=ink); y += 52
+            for t_ in rep["top_expenses"]:
+                try:
+                    ds = datetime.date.fromisoformat(t_["date"]).strftime("%d.%m")
+                except Exception:
+                    ds = t_["date"]
+                d.text((M + 12, y), f"{ds}   {clean(t_['title'])[:40]}  ({clean(t_['category'])})", font=f_b, fill=ink)
+                amt_s = tl(t_["amount"])
+                d.text((W - M - d.textlength(amt_s, font=f_b), y), amt_s, font=f_b, fill=red)
+                y += 40
+
+        # Tüm işlemler (yeni sayfa)
+        if rep["transactions"]:
+            im, d = new_page()
+            y = 60
+            d.text((M, y), f"{rep['label']} — Tüm İşlemler ({len(rep['transactions'])})", font=f_h, fill=ink); y += 56
+            for t_ in rep["transactions"]:
+                if y > Hh - 110:
+                    im, d = new_page()
+                    y = 60
+                try:
+                    ds = datetime.date.fromisoformat(t_["date"]).strftime("%d.%m.%Y")
+                except Exception:
+                    ds = t_["date"]
+                is_inc = t_["type"] == "Gelir"
+                d.text((M, y), ds, font=f_s, fill=muted)
+                d.text((M + 150, y), clean(t_["title"])[:44], font=f_s, fill=ink)
+                d.text((M + 700, y), clean(t_["category"])[:20], font=f_s, fill=muted)
+                amt_s = ("+" if is_inc else "-") + tl(t_["amount"])
+                d.text((W - M - d.textlength(amt_s, font=f_s), y), amt_s, font=f_s, fill=green if is_inc else red)
+                y += 34
+
+        buf = io.BytesIO()
+        pages[0].save(buf, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
+        return buf.getvalue()
+
+    def _report_output_dir():
+        """Masaüstü: Masaüstü/FinansKoc Raporlari  •  Android: İndirilenler (yazılamazsa uygulama klasörü)."""
+        cands = []
+        if _is_mobile_platform():
+            cands += ["/storage/emulated/0/Download/FinansKoc", "/sdcard/Download/FinansKoc"]
+        else:
+            home = os.path.expanduser("~")
+            cands += [os.path.join(home, "Desktop", "FinansKoc Raporlari"),
+                      os.path.join(home, "OneDrive", "Desktop", "FinansKoc Raporlari"),
+                      os.path.join(home, "Documents", "FinansKoc Raporlari")]
+        cands.append(os.path.join(_STORAGE_DIR, "Raporlar"))
+        for c in cands:
+            try:
+                os.makedirs(c, exist_ok=True)
+                test = os.path.join(c, ".yazma_testi")
+                with open(test, "w") as tf:
+                    tf.write("ok")
+                os.remove(test)
+                return c
+            except Exception:
+                continue
+        return _STORAGE_DIR
+
+    def export_monthly_report(kind: str):
+        ym = report_state["ym"]
+        if not ym:
+            return
+        report_status.value = "⏳ Rapor hazırlanıyor..."
+        report_status.color = TEXT_MUTED
+        page.update()
+
+        def _work():
+            try:
+                rep = build_monthly_report(ym)
+                if kind == "pdf":
+                    try:
+                        data = build_report_pdf(rep)
+                    except ImportError:
+                        report_status.value = "❌ PDF için 'pillow' paketi gerekli: pip install pillow"
+                        report_status.color = DANGER
+                        page.update()
+                        return
+                    fname = f"FinansKoc Rapor {ym}.pdf"
+                else:
+                    data = build_report_xlsx(rep)
+                    fname = f"FinansKoc Rapor {ym}.xlsx"
+
+                # Tarayıcı (web) modunda dosyayı kullanıcının cihazına indir
+                if bool(getattr(page, "web", False)) and _native_fp["fp"] is not None:
+                    async def _save_web():
+                        try:
+                            await _native_fp["fp"].save_file(file_name=fname, src_bytes=data)
+                            report_status.value = f"✅ '{fname}' indirildi."
+                            report_status.color = ACCENT
+                        except Exception as ex:
+                            report_status.value = f"❌ İndirilemedi: {ex}"
+                            report_status.color = DANGER
+                        page.update()
+                    page.run_task(_save_web)
+                    return
+
+                out_dir = _report_output_dir()
+                path = os.path.join(out_dir, fname)
+                with open(path, "wb") as wf:
+                    wf.write(data)
+                report_status.value = f"✅ Kaydedildi: {path}"
+                report_status.color = ACCENT
+                page.update()
+                notify(f"📄 Rapor kaydedildi: {fname}", ACCENT)
+                if os.name == "nt":
+                    try:
+                        os.startfile(path)
+                    except Exception:
+                        pass
+            except Exception as ex:
+                report_status.value = f"❌ Rapor oluşturulamadı: {ex}"
+                report_status.color = DANGER
+                page.update()
+
+        _run_bg(_work)
+
+    report_body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
+    report_month_label = ft.Text("", size=15, weight=ft.FontWeight.BOLD, color="white", text_align=ft.TextAlign.CENTER)
+    report_status = ft.Text("", size=11, color=TEXT_MUTED, selectable=True)
+
+    def _summary_card(title, value_text, value_color, change_ctrl):
+        return ft.Container(
+            content=ft.Column([
+                ft.Text(title, size=11, color=TEXT_MUTED),
+                ft.Text(value_text, size=14.5, weight=ft.FontWeight.BOLD, color=value_color),
+                change_ctrl,
+            ], spacing=2),
+            padding=10, border_radius=12, bgcolor="#0F172A", border=border.all(1, "#334155"), expand=True,
+        )
+
+    def render_monthly_report():
+        ym = report_state["ym"]
+        rep = build_monthly_report(ym)
+        report_month_label.value = rep["label"]
+        report_body.controls.clear()
+
+        report_body.controls.append(ft.Row([
+            _summary_card("Gelir", format_tl(rep["income"]), ACCENT, _change_text(rep["income_change"])),
+            _summary_card("Gider", format_tl(rep["expense"]), DANGER, _change_text(rep["expense_change"], inverse=True)),
+        ], spacing=8))
+        net_col = ACCENT if rep["net"] >= 0 else DANGER
+        report_body.controls.append(ft.Row([
+            _summary_card("Net (Gelir − Gider)", format_tl(rep["net"]), net_col,
+                          ft.Text(f"geçen ay: {format_tl(rep['prev_net'])}", size=10.5, color=TEXT_MUTED)),
+            _summary_card("Günlük ort. harcama", format_tl(rep["daily_avg"]), "white",
+                          ft.Text(f"{rep['count']} işlem • {rep['elapsed_days']}/{rep['days_in_month']} gün", size=10.5, color=TEXT_MUTED)),
+        ], spacing=8))
+
+        # Pasta grafiği
+        report_body.controls.append(ft.Text("🥧 Kategorilere Göre Harcama", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+        slices = _pie_slices(rep)
+        if not slices:
+            report_body.controls.append(ft.Text("Bu ay kayıtlı gider yok.", size=12, color=TEXT_MUTED, italic=True))
+        else:
+            try:
+                center_val = format_tl(rep["expense"])
+                img = _render_pie_image(slices, "Toplam gider", center_val, size=440)
+                report_body.controls.append(ft.Row([_image_control_from_pil(img, width=220, height=220)], alignment=ft.MainAxisAlignment.CENTER))
+            except Exception:
+                pass  # Pillow yoksa aşağıdaki oran çubukları yine gösterilir
+            for lbl, val, col in slices:
+                pct = val / rep["expense"] if rep["expense"] else 0
+                report_body.controls.append(ft.Column([
+                    ft.Row([
+                        ft.Container(width=12, height=12, bgcolor=col, border_radius=3),
+                        ft.Text(lbl, size=12, color="white", expand=True),
+                        ft.Text(f"{format_tl(val)}  %{pct * 100:.1f}", size=12, color="white", weight=ft.FontWeight.W_500),
+                    ], spacing=8),
+                    ft.ProgressBar(value=pct, color=col, bgcolor="#334155", height=5),
+                ], spacing=3))
+
+        # Geçen ayla karşılaştırma
+        report_body.controls.append(ft.Text(f"📊 {rep['prev_label']} ile Karşılaştırma", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+        if not rep["categories"]:
+            report_body.controls.append(ft.Text("Karşılaştırılacak gider yok.", size=12, color=TEXT_MUTED, italic=True))
+        for c in rep["categories"]:
+            if c["prev"] <= 0:
+                ch_txt, ch_col = "yeni", WARNING
+            else:
+                ch = c["change"]
+                ch_txt = f"{'▲' if ch > 0 else '▼'} %{abs(ch):.0f}"
+                ch_col = DANGER if ch > 0.05 else (ACCENT if ch < -0.05 else TEXT_MUTED)
+            report_body.controls.append(ft.Container(
+                content=ft.Row([
+                    ft.Column([
+                        ft.Text(c["category"], size=12, color="white", weight=ft.FontWeight.W_500),
+                        ft.Text(f"{format_tl(c['amount'])}  ←  {format_tl(c['prev'])}", size=10.5, color=TEXT_MUTED),
+                    ], spacing=1, expand=True),
+                    ft.Text(ch_txt, size=12, color=ch_col, weight=ft.FontWeight.BOLD),
+                ]),
+                padding=pad.symmetric(horizontal=10, vertical=6), border_radius=8, bgcolor="#0F172A",
+                border=border.all(1, "#334155"),
+            ))
+
+        # En büyük harcamalar
+        if rep["top_expenses"]:
+            report_body.controls.append(ft.Text("🔝 En Büyük 5 Harcama", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+            for t_ in rep["top_expenses"]:
+                report_body.controls.append(ft.Row([
+                    ft.Text(f"{t_['date'][8:10]}.{t_['date'][5:7]}  {t_['title']}", size=11.5, color="white", expand=True,
+                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(format_tl(t_["amount"]), size=11.5, color=DANGER),
+                ]))
+        page.update()
+
+    def change_report_month(delta):
+        report_state["ym"] = _ym_shift(report_state["ym"], delta)
+        report_status.value = ""
+        render_monthly_report()
+
+    monthly_report_dialog = ft.AlertDialog(
+        title=ft.Row([
+            ft.Icon(Icons.PIE_CHART, color=ACCENT, size=22),
+            ft.Text("Aylık Rapor", size=16, weight=ft.FontWeight.BOLD, color="white"),
+        ], spacing=8),
+        content=ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.IconButton(icon=Icons.CHEVRON_LEFT, icon_color="white", tooltip="Önceki ay", on_click=lambda e: change_report_month(-1)),
+                    ft.Container(content=report_month_label, expand=True, alignment=align.center),
+                    ft.IconButton(icon=Icons.CHEVRON_RIGHT, icon_color="white", tooltip="Sonraki ay", on_click=lambda e: change_report_month(1)),
+                ]),
+                report_body,
+                ft.Row([
+                    Button("📄 PDF'e Aktar", bgcolor="#B91C1C", color="white", expand=True, on_click=lambda e: export_monthly_report("pdf")),
+                    Button("📊 Excel'e Aktar", bgcolor="#047857", color="white", expand=True, on_click=lambda e: export_monthly_report("xlsx")),
+                ], spacing=8),
+                report_status,
+            ], spacing=8),
+            width=390,
+            height=560,
+        ),
+        actions=[TextButton("Kapat", on_click=lambda e: close_popup(monthly_report_dialog))],
+    )
+
+    def open_monthly_report_dialog(e=None):
+        d = get_active_date()
+        report_state["ym"] = f"{d.year:04d}-{d.month:02d}"
+        report_status.value = ""
+        render_monthly_report()
+        show_popup(monthly_report_dialog)
+
     # 6. BÖLÜMSEL VE TEKİL VERİ SIFIRLAMA / SİLME SİSTEMİ
     def confirm_action(title, message, on_confirm):
         def do_confirm(e):
@@ -4512,7 +5192,9 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 )
                 for p_tok in person_name.replace("&", " ").split():
                     if len(p_tok) >= 2:
-                        cleaned_sh = re.sub(rf"\b{re.escape(p_tok)}\w*\b", " ", cleaned_sh, flags=re.IGNORECASE)
+                        # "Burak'tan" → kişi adıyla birlikte kesme işaretli eki de sil (eskiden başlık "Tan" oluyordu)
+                        cleaned_sh = re.sub(rf"\b{re.escape(p_tok)}(?:['’]\w+)?\w*\b", " ", cleaned_sh, flags=re.IGNORECASE)
+                cleaned_sh = re.sub(r"(?:^|\s)['’]\w+", " ", cleaned_sh)  # sahipsiz kalmış ekler ('tan, 'dan, 'e)
                 sh_title = " ".join(cleaned_sh.split()).strip(" '-’\".,").title()
 
                 is_direct_receivable_only = (
@@ -5617,6 +6299,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         color="white",
                         on_click=open_statement_analyzer_dialog
                     ),
+                    Button(
+                        "📈 Aylık Rapor (Grafik • Karşılaştırma • PDF/Excel)",
+                        bgcolor="#7C3AED",
+                        color="white",
+                        on_click=open_monthly_report_dialog
+                    ),
                 ], spacing=8),
                 padding=pad.symmetric(horizontal=16, vertical=4)
             ),
@@ -5752,6 +6440,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     Button("📄 PDF Ekstre Yükle", bgcolor="#065F46", color="white", expand=True, on_click=open_statement_analyzer_dialog),
                     Button("📷 Kamera Fiş OCR", bgcolor="#334155", color="white", expand=True, on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())),
                 ], spacing=8),
+                Button("📈 Aylık Rapor (Grafik • Karşılaştırma • PDF/Excel)", bgcolor="#7C3AED", color="white", on_click=open_monthly_report_dialog),
                 ft.ListView(items, spacing=8, expand=True)
             ], spacing=12, expand=True),
             padding=16,
