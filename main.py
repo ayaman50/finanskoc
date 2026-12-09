@@ -70,7 +70,9 @@ class SafeAlignment:
 align = SafeAlignment()
 
 class SafeBorder:
-    def all(self, width=1, color="#334155"):
+    def all(self, width=1, color=None):
+        if color is None:
+            color = current_theme()["line"]
         if hasattr(ft, "Border") and hasattr(ft.Border, "all"):
             return ft.Border.all(width, color)
         elif hasattr(ft, "border") and hasattr(ft.border, "all"):
@@ -389,6 +391,55 @@ def set_privacy_state(masked: bool):
     except Exception:
         pass
 
+# ==========================================
+# KOYU / AÇIK TEMA (seçim SQLite app_settings tablosunda 'theme_mode' anahtarıyla saklanır)
+# ==========================================
+THEMES = {
+    "dark": {
+        "bg": "#0F172A", "card": "#1E293B", "card_alt": "#162032", "card_border": "#1E293B",
+        "line": "#334155", "nav": "#0F172A",
+        "text": "#F8FAFC", "text2": "#CBD5E1", "muted": "#94A3B8",
+        "accent": "#10B981", "primary": "#4F46E5", "warning": "#F59E0B", "danger": "#EF4444", "gold": "#D4AF37",
+        "ok_text": "#A7F3D0", "warn_text": "#FDE68A", "indigo_text": "#C7D2FE", "info": "#38BDF8", "indigo": "#818CF8",
+    },
+    "light": {
+        "bg": "#F4F6F9", "card": "#FFFFFF", "card_alt": "#F1F5F9", "card_border": "#E2E8F0",
+        "line": "#E2E8F0", "nav": "#FFFFFF",
+        "text": "#0F172A", "text2": "#334155", "muted": "#475569",
+        "accent": "#0F766E", "primary": "#4338CA", "warning": "#D97706", "danger": "#DC2626", "gold": "#B7791F",
+        "ok_text": "#047857", "warn_text": "#92400E", "indigo_text": "#3730A3", "info": "#0284C7", "indigo": "#4F46E5",
+    },
+}
+THEME_STATE = {"mode": "dark"}
+_APP_RESTORE = {}
+_BRIDGE_TARGETS = {}
+
+def current_theme() -> dict:
+    return THEMES.get(THEME_STATE["mode"], THEMES["dark"])
+
+def load_theme_mode() -> str:
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM app_settings WHERE key = 'theme_mode'")
+        row = cur.fetchone()
+        conn.close()
+        THEME_STATE["mode"] = "light" if (row and str(row[0]) == "light") else "dark"
+    except Exception:
+        THEME_STATE["mode"] = "dark"
+    return THEME_STATE["mode"]
+
+def set_theme_mode(mode: str):
+    THEME_STATE["mode"] = "light" if mode == "light" else "dark"
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cur = conn.cursor()
+        cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('theme_mode', ?)", (THEME_STATE["mode"],))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
 load_privacy_state()
 
 def format_tl(val, force_show=False):
@@ -530,7 +581,16 @@ def calculate_days_until_day(target_day: int, ref_date: datetime.date):
 
 def main(page: ft.Page):
     page.title = "FinansKoç • Akıllı Mobil Finans Asistanı"
-    page.theme_mode = ft.ThemeMode.DARK
+    load_theme_mode()
+    T = current_theme()
+    IS_LIGHT = THEME_STATE["mode"] == "light"
+    page.theme_mode = ft.ThemeMode.LIGHT if IS_LIGHT else ft.ThemeMode.DARK
+    page.bgcolor = T["bg"]
+    try:
+        page.theme = ft.Theme(color_scheme_seed=T["accent"])
+        page.dark_theme = ft.Theme(color_scheme_seed=T["accent"])
+    except Exception:
+        pass
     page.padding = 0
     page.spacing = 0
     
@@ -558,32 +618,66 @@ def main(page: ft.Page):
                 pass
 
     # Renk Paleti
-    PRIMARY = "#4F46E5"
-    ACCENT = "#10B981"
-    GOLD = "#D4AF37"      # Şampanya Altını (FinansKoç Asistan Botu & Lüks Vurgular)
-    CARD_BG = "#1E293B"
-    TEXT_MUTED = "#94A3B8"
-    DANGER = "#EF4444"
-    WARNING = "#F59E0B"
+    PRIMARY = T["primary"]
+    ACCENT = T["accent"]       # Ana vurgu (koyu #10B981 / açık #0F766E)
+    GOLD = T["gold"]           # Şampanya Altını (FinansKoç Asistan Botu & Lüks Vurgular)
+    CARD_BG = T["card"]
+    TEXT_MUTED = T["muted"]
+    DANGER = T["danger"]
+    WARNING = T["warning"]
 
     current_tab_index = 0
 
-    # Evrensel Dialog Açma / Kapatma (Tek tıkla kapanma garantili Flet 1.0 & 0.x uyumlu)
-    def show_popup(dialog_control):
-        if hasattr(page, "_dialogs") and hasattr(page._dialogs, "controls"):
+    # Evrensel Dialog Açma / Kapatma (Flet 1.x ve 0.x için ayrı, güvenli yollar)
+    # ESKİ HATA: Kapatırken pencere aynı anda dialog yığınından da siliniyordu. Flet 1.x'te bu, kapanma
+    # animasyonu bitmeden pencereyi "sahipsiz" bırakıyor; 'İptal'e basınca pencere kapanmıyor ve arka
+    # plan (alt menü dahil) kilitleniyordu. Artık yalnızca open=False gönderiliyor; yığından çıkarmayı
+    # Flet'in kendi kapanma (on_dismiss) mekanizması yapıyor.
+    _FORM_DEFAULTS = {}
+
+    def _iter_inputs(ctrl, depth=0):
+        if ctrl is None or depth > 12:
+            return
+        if isinstance(ctrl, (ft.TextField, ft.Dropdown, ft.Checkbox, ft.Switch)):
+            yield ctrl
+        for attr in ("content", "controls", "title"):
+            sub = getattr(ctrl, attr, None)
+            if isinstance(sub, list):
+                for c in sub:
+                    yield from _iter_inputs(c, depth + 1)
+            elif sub is not None and not isinstance(sub, (str, int, float)):
+                yield from _iter_inputs(sub, depth + 1)
+
+    def _snapshot_form_defaults(dialogs):
+        for dlg in dialogs:
+            _FORM_DEFAULTS[id(dlg)] = [(c, getattr(c, "value", None), getattr(c, "error_text", None)) for c in _iter_inputs(getattr(dlg, "content", None))]
+
+    def _reset_form(dialog_control):
+        for c, val, err in _FORM_DEFAULTS.get(id(dialog_control), []):
             try:
-                if dialog_control in page._dialogs.controls:
-                    page._dialogs.controls.remove(dialog_control)
+                c.value = val
+                if hasattr(c, "error_text"):
+                    c.error_text = err
             except Exception:
                 pass
-        dialog_control.open = False
-        if hasattr(page, "show_dialog"):
+
+    def show_popup(dialog_control):
+        if hasattr(page, "show_dialog"):                       # Flet 1.x
+            stack = getattr(getattr(page, "_dialogs", None), "controls", None)
+            if stack is not None and dialog_control in stack:
+                if getattr(dialog_control, "open", False):
+                    return                                     # zaten açık: ikinci kez açma
+                try:
+                    stack.remove(dialog_control)               # kapanmış ama yığından henüz düşmemiş kopya
+                except Exception:
+                    pass
+            dialog_control.open = False
             try:
                 page.show_dialog(dialog_control)
                 return
             except Exception:
                 pass
-        if hasattr(page, "open"):
+        if hasattr(page, "open"):                              # Flet 0.2x
             try:
                 page.open(dialog_control)
                 return
@@ -593,34 +687,37 @@ def main(page: ft.Page):
         dialog_control.open = True
         page.update()
 
-    def close_popup(dialog_control=None):
-        if dialog_control is not None:
+    def close_popup(dialog_control=None, reset=True):
+        if dialog_control is None:
+            if hasattr(page, "pop_dialog"):
+                try:
+                    page.pop_dialog()
+                except Exception:
+                    pass
+            page.update()
+            return
+        if hasattr(page, "show_dialog"):                       # Flet 1.x: sadece kapat
+            if getattr(dialog_control, "open", False):
+                dialog_control.open = False
+                try:
+                    dialog_control.update()
+                except Exception:
+                    page.update()
+        elif hasattr(page, "close"):                           # Flet 0.2x
+            try:
+                page.close(dialog_control)
+            except Exception:
+                dialog_control.open = False
+                page.update()
+        else:
             dialog_control.open = False
-            try:
-                dialog_control.update()
-            except Exception:
-                pass
-            if hasattr(page, "_dialogs") and hasattr(page._dialogs, "controls"):
-                try:
-                    if dialog_control in page._dialogs.controls:
-                        page._dialogs.controls.remove(dialog_control)
-                    page._dialogs.update()
-                except Exception:
-                    pass
-            if hasattr(page, "close"):
-                try:
-                    page.close(dialog_control)
-                except Exception:
-                    pass
-        elif hasattr(page, "pop_dialog"):
-            try:
-                page.pop_dialog()
-            except Exception:
-                pass
-        page.update()
+            page.update()
+        if reset:
+            _reset_form(dialog_control)
 
     # Bildirim (SnackBar)
-    def notify(msg, color="#10B981"):
+    def notify(msg, color=None):
+        color = color or ACCENT
         sb = ft.SnackBar(
             content=ft.Text(msg, color="white", weight=ft.FontWeight.W_500),
             bgcolor=color,
@@ -1958,7 +2055,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         border_radius=10
     )
 
-    trans_date_label = ft.Text(f"📅 İşlem Tarihi: {format_turkish_date(selected_trans_date['date'], False)}", size=12.5, color="white", weight=ft.FontWeight.W_500)
+    trans_date_label = ft.Text(f"📅 İşlem Tarihi: {format_turkish_date(selected_trans_date['date'], False)}", size=12.5, color=T["text"], weight=ft.FontWeight.W_500)
 
     def on_trans_date_picked(e):
         if trans_date_picker.value:
@@ -1989,8 +2086,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         padding=pad.symmetric(horizontal=12, vertical=4),
         border_radius=10,
-        bgcolor="#0F172A",
-        border=border.all(1, "#334155")
+        bgcolor=T["bg"],
+        border=border.all(1, T["line"])
     )
     
     is_shared_check = ft.Checkbox(value=False)
@@ -2007,7 +2104,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     shared_toggle_row = ft.Container(
         content=ft.Row([
             is_shared_check,
-            ft.Text("Ortak Harcama (Hesabı Arkadaşlarla Bölüş)", size=12.5, color="white", expand=True)
+            ft.Text("Ortak Harcama (Hesabı Arkadaşlarla Bölüş)", size=12.5, color=T["text"], expand=True)
         ], spacing=8),
         on_click=lambda e: (setattr(is_shared_check, "value", not is_shared_check.value), on_shared_toggle())
     )
@@ -2259,6 +2356,193 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         page.run_task(_pick)
         return True
 
+    # --- UYGULAMA İÇİ KAMERA (flet-camera) ---
+    # Eski APK'da "Kamerayı Aç" Chrome'u açıyordu; Chrome öndeyken Android FinansKoç'u donduruyor ve
+    # çekilen fotoğraf uygulamaya hiç ulaşmıyordu (galeri çalışıyor, kamera çalışmıyor sorunu).
+    # Artık kamera önizlemesi uygulamanın içinde açılır, çekilen kare doğrudan geçerli bir .jpg dosyasına yazılıp OCR'a verilir.
+    try:
+        import flet_camera as _fcam
+    except Exception:
+        _fcam = None
+    _cam_state = {"ctrl": None, "busy": False, "ready": False}
+    cam_status_text = ft.Text("", size=11.5, color=TEXT_MUTED, text_align=ft.TextAlign.CENTER)
+    cam_holder = ft.Container(height=380, bgcolor="#000000", border_radius=12, alignment=ft.Alignment(0, 0),
+                              clip_behavior=ft.ClipBehavior.HARD_EDGE)
+
+    def _camera_supported() -> bool:
+        return _fcam is not None and hasattr(page, "run_task") and (_is_mobile_platform() or bool(getattr(page, "web", False)))
+
+    def _cam_message(msg, color=None):
+        cam_status_text.value = msg
+        cam_status_text.color = color or TEXT_MUTED
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    def _cam_release():
+        _cam_state.update({"ctrl": None, "busy": False, "ready": False})
+        cam_holder.content = None
+
+    def _close_camera_dialog(e=None, msg=None):
+        _cam_release()
+        close_popup(camera_dialog, reset=False)
+        if msg:
+            ocr_progress.visible = False
+            ocr_status_text.color = WARNING
+            ocr_status_text.value = msg
+            try:
+                page.update()
+            except Exception:
+                pass
+
+    def _friendly_camera_error(ex) -> str:
+        t = str(ex or "").lower()
+        if "denied" in t or "permission" in t or "access" in t:
+            return "🚫 Kamera izni verilmedi. Ayarlar > Uygulamalar > FinansKoç > İzinler'den Kamera'ya izin verin ya da 'Galeriden Seç'i kullanın."
+        if "timeout" in t or isinstance(ex, TimeoutError):
+            return "⏳ Kamera yanıt vermedi. İzin penceresini onayladıysanız 'Tekrar Dene'ye basın."
+        if "no_camera" in t or "notfound" in t or "not found" in t:
+            return "📷 Bu cihazda kullanılabilir kamera bulunamadı. 'Galeriden Seç' ile devam edin."
+        return f"❌ Kamera açılamadı ({str(ex)[:80]}). 'Galeriden Seç' ile devam edebilirsiniz."
+
+    async def _cam_invoke(cam, method, args=None, timeout=90):
+        try:
+            return await cam._invoke_method(method, args, timeout=timeout)
+        except TypeError:
+            return await cam._invoke_method(method, args)
+
+    async def _cam_start():
+        if _cam_state["busy"]:
+            return
+        _cam_state["busy"] = True
+        _cam_state["ready"] = False
+        _cam_message("📷 Kamera başlatılıyor... (ilk kullanımda kamera iznini onaylayın)")
+        try:
+            cam = _fcam.Camera(expand=True, preview_enabled=True)
+            _cam_state["ctrl"] = cam
+            cam_holder.content = cam
+            page.update()
+            cams = await cam.get_available_cameras()
+            if not cams:
+                raise RuntimeError("no_camera")
+            back = next((c for c in cams if getattr(c, "lens_direction", None) == _fcam.CameraLensDirection.BACK), cams[0])
+            await _cam_invoke(cam, "initialize", {
+                "description": back,
+                "resolution_preset": _fcam.ResolutionPreset.HIGH,
+                "enable_audio": False,
+                "fps": None, "video_bitrate": None, "audio_bitrate": None,
+                "image_format_group": None,
+            })
+            try:
+                await cam.set_focus_mode(_fcam.FocusMode.AUTO)
+            except Exception:
+                pass
+            _cam_state["ready"] = True
+            _cam_message("✅ Fişi çerçeveye sığdırın ve '📸 Çek'e basın.", ACCENT)
+        except Exception as ex:
+            _cam_state["ready"] = False
+            cam_holder.content = ft.Icon(Icons.NO_PHOTOGRAPHY, color=TEXT_MUTED, size=48)
+            _cam_message(_friendly_camera_error(ex), DANGER)
+        finally:
+            _cam_state["busy"] = False
+
+    def _save_captured_image(data) -> str:
+        """Kameradan dönen baytları doğrular, gerekirse küçültür ve geçerli bir yerel .jpg yoluna yazar."""
+        import tempfile, io, time as _t
+        if not data:
+            raise ValueError("empty")
+        data = bytes(data)
+        if len(data) < 1024:
+            raise ValueError("empty")
+        out_path = os.path.join(tempfile.gettempdir(), f"finanskoc_kamera_{int(_t.time())}.jpg")
+        try:
+            from PIL import Image
+            img = Image.open(io.BytesIO(data))
+            img.load()
+            if img.width < 50 or img.height < 50:
+                raise ValueError("corrupt")
+            try:
+                from PIL import ImageOps
+                img = ImageOps.exif_transpose(img)
+            except Exception:
+                pass
+            img = img.convert("RGB")
+            img.thumbnail((2000, 2000))
+            img.save(out_path, "JPEG", quality=88)
+        except ImportError:
+            with open(out_path, "wb") as wf:
+                wf.write(data)
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("corrupt")
+        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+            raise ValueError("empty")
+        return out_path
+
+    async def _cam_capture():
+        cam = _cam_state["ctrl"]
+        if cam is None or not _cam_state["ready"] or _cam_state["busy"]:
+            _cam_message("⏳ Kamera henüz hazır değil. Birkaç saniye bekleyin veya 'Tekrar Dene'ye basın.", WARNING)
+            return
+        _cam_state["busy"] = True
+        _cam_message("📸 Fotoğraf çekiliyor...")
+        try:
+            data = await _cam_invoke(cam, "take_picture", None, timeout=30)
+            f_path = _save_captured_image(data)
+        except ValueError as ex:
+            _cam_state["busy"] = False
+            msg = "boş" if str(ex) == "empty" else "bozuk"
+            _cam_message(f"⚠️ Çekilen görüntü {msg} geldi. Tekrar çekin veya 'Galeriden Seç'i kullanın.", WARNING)
+            return
+        except Exception as ex:
+            _cam_state["busy"] = False
+            _cam_message(_friendly_camera_error(ex), DANGER)
+            return
+        _close_camera_dialog()
+        process_receipt_file_path(f_path)
+
+    def _cam_gallery(e=None):
+        _close_camera_dialog()
+        ocr_progress.visible = False
+        ocr_status_text.color = TEXT_MUTED
+        ocr_status_text.value = "🖼️ Galeriden fiş fotoğrafını veya PDF faturayı seçin."
+        page.update()
+        trigger_receipt_file_picker()
+
+    def _cam_cancel(e=None):
+        _close_camera_dialog(msg="ℹ️ Fotoğraf çekimi iptal edildi. İsterseniz 'Fotoğraf / PDF Seç' ile galeriden yükleyin.")
+
+    camera_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Row([ft.Icon(Icons.CAMERA_ALT, color=ACCENT, size=20),
+                      ft.Text("Fiş Fotoğrafı Çek", size=15, weight=ft.FontWeight.BOLD, color=T["text"])], spacing=8),
+        content=ft.Container(width=340, content=ft.Column([
+            cam_holder,
+            cam_status_text,
+            ft.Row([
+                Button("📸 Çek", bgcolor=ACCENT, color="white", expand=True, on_click=lambda e: page.run_task(_cam_capture)),
+                Button("🔄 Tekrar Dene", bgcolor=T["line"], color=T["text"], expand=True, on_click=lambda e: page.run_task(_cam_start)),
+            ], spacing=8),
+            Button("🖼️ Galeriden Seç", bgcolor=T["line"], color=T["text"], on_click=_cam_gallery),
+        ], spacing=8, tight=True)),
+        actions=[TextButton("İptal", on_click=_cam_cancel)],
+    )
+
+    def open_in_app_camera() -> bool:
+        if not _camera_supported():
+            return False
+        try:
+            _cam_release()
+            cam_status_text.value = ""
+            show_popup(camera_dialog)
+            page.run_task(_cam_start)
+            return True
+        except Exception as ex:
+            notify(_friendly_camera_error(ex), DANGER)
+            return False
+
     def open_real_camera_and_scan(e=None):
         """
         Kamera butonuna basıldığında:
@@ -2278,12 +2562,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             ocr_status_text.color = ACCENT
             ocr_status_text.value = "📸 Telefonda açılan menüden 'Kamera'yı seçip fişi çekin veya galeriden seçin; otomatik okunacaktır."
             page.update()
-            if _is_mobile_platform():
-                # APK: telefonun kamerası doğrudan açılır (capture="environment"); çekilen foto uygulamaya aktarılır
-                ocr_status_text.value = "📸 Kamera açılıyor... Fişi çekin, ardından FinansKoç'a geri dönün; tutar otomatik dolacak."
+            # Uygulama içi kamera (Android/iOS/Web): fotoğraf uygulamadan çıkmadan çekilir
+            if open_in_app_camera():
+                ocr_status_text.value = "📸 Kamera açıldı. Fişi çekin; tutar ve işyeri otomatik okunacak."
                 page.update()
-                if open_external_url(f"{get_bridge_base_url()}/camera"):
-                    return
+                return
+            if _is_mobile_platform():
+                ocr_status_text.value = "ℹ️ Uygulama içi kamera kullanılamıyor; galeriden fiş fotoğrafı seçin."
+                page.update()
             if pick_file_native("receipt"):
                 return
             if not open_external_url(f"{get_bridge_base_url()}/camera"):
@@ -2395,7 +2681,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         content=ft.Column([
             ft.Row([
                 ft.Icon(Icons.CAMERA_ALT, color=ACCENT, size=18),
-                ft.Text("Kamera ile Fiş / Fatura Tarama (Gerçek OCR)", size=12.5, weight=ft.FontWeight.BOLD, color="white", expand=True),
+                ft.Text("Kamera ile Fiş / Fatura Tarama (Gerçek OCR)", size=12.5, weight=ft.FontWeight.BOLD, color=T["text"], expand=True),
                 ft.Container(
                     content=ft.Text("Gerçek OCR", size=9.5, color="white", weight=ft.FontWeight.BOLD),
                     bgcolor="#065F46",
@@ -2413,8 +2699,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ),
                 Button(
                     "🖼️ Fotoğraf / PDF Seç",
-                    bgcolor="#334155",
-                    color="white",
+                    bgcolor=T["line"],
+                    color=T["text"],
                     expand=True,
                     on_click=trigger_receipt_file_picker
                 ),
@@ -2433,8 +2719,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         ], spacing=6),
         padding=10,
         border_radius=12,
-        bgcolor="#0F172A",
-        border=border.all(1, "#334155")
+        bgcolor=T["bg"],
+        border=border.all(1, T["line"])
     )
 
     def refresh_account_dropdown():
@@ -2599,7 +2885,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ocr_picker_btn,
                 ocr_progress,
                 ocr_status_text,
-                ft.Divider(color="#334155"),
+                ft.Divider(color=T["line"]),
                 input_type,
                 trans_date_row,
                 input_title,
@@ -3419,7 +3705,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             stmt_preview_column.controls.append(
                 ft.Container(
                     content=ft.Row([
-                        ft.Text(f"{idx}. {it['date']} • {it['title']} ({it['category']})", size=11.5, color="white", expand=True),
+                        ft.Text(f"{idx}. {it['date']} • {it['title']} ({it['category']})", size=11.5, color=T["text"], expand=True),
                         ft.Text(
                             f"{'+' if is_inc else '-'}{format_tl(it['amount'])}",
                             size=12,
@@ -3429,8 +3715,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=pad.symmetric(horizontal=10, vertical=6),
                     border_radius=8,
-                    bgcolor="#0F172A",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["bg"],
+                    border=border.all(1, T["line"])
                 )
             )
         page.update()
@@ -3698,7 +3984,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     statement_analyzer_dialog = ft.AlertDialog(
         title=ft.Row([
             ft.Icon(Icons.PICTURE_AS_PDF, color=ACCENT, size=22),
-            ft.Text("PDF Ekstre & Hesap Dökümü Analizi", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ft.Text("PDF Ekstre & Hesap Dökümü Analizi", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
         ], spacing=8),
         content=ft.Container(
             content=ft.Column([
@@ -3727,7 +4013,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ], spacing=6),
                 stmt_progress,
                 stmt_text_input,
-                Button("🔍 Gelir / Gider Kalemlerini Analiz Et", bgcolor="#334155", color="white", on_click=run_statement_analysis),
+                Button("🔍 Gelir / Gider Kalemlerini Analiz Et", bgcolor=T["line"], color=T["text"], on_click=run_statement_analysis),
                 stmt_summary_text,
                 stmt_sync_balance,
                 stmt_preview_column,
@@ -4262,15 +4548,31 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     fname = f"FinansKoc Rapor {ym}.xlsx"
 
                 # Tarayıcı (web) modunda dosyayı kullanıcının cihazına indir
-                if bool(getattr(page, "web", False)) and _native_fp["fp"] is not None:
+                # Web ve telefon (Flet 1.x): sistemin "Kaydet" penceresi açılır, kullanıcı yeri seçer
+                if (bool(getattr(page, "web", False)) or _is_mobile_platform()) and _native_fp["fp"] is not None:
                     async def _save_web():
                         try:
-                            await _native_fp["fp"].save_file(file_name=fname, src_bytes=data)
-                            report_status.value = f"✅ '{fname}' indirildi."
-                            report_status.color = ACCENT
-                        except Exception as ex:
-                            report_status.value = f"❌ İndirilemedi: {ex}"
-                            report_status.color = DANGER
+                            res = await _native_fp["fp"].save_file(file_name=fname, src_bytes=data)
+                            if bool(getattr(page, "web", False)):
+                                report_status.value = f"✅ '{fname}' indirildi."
+                                report_status.color = ACCENT
+                            elif res:
+                                report_status.value = f"✅ Kaydedildi: {res}"
+                                report_status.color = ACCENT
+                            else:
+                                report_status.value = "ℹ️ Kaydetme iptal edildi."
+                                report_status.color = TEXT_MUTED
+                        except Exception:
+                            try:
+                                out_dir = _report_output_dir()
+                                path = os.path.join(out_dir, fname)
+                                with open(path, "wb") as wf:
+                                    wf.write(data)
+                                report_status.value = f"✅ Kaydedildi: {path}"
+                                report_status.color = ACCENT
+                            except Exception as ex2:
+                                report_status.value = f"❌ Kaydedilemedi: {ex2}"
+                                report_status.color = DANGER
                         page.update()
                     page.run_task(_save_web)
                     return
@@ -4296,7 +4598,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         _run_bg(_work)
 
     report_body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
-    report_month_label = ft.Text("", size=15, weight=ft.FontWeight.BOLD, color="white", text_align=ft.TextAlign.CENTER)
+    report_month_label = ft.Text("", size=15, weight=ft.FontWeight.BOLD, color=T["text"], text_align=ft.TextAlign.CENTER)
     report_status = ft.Text("", size=11, color=TEXT_MUTED, selectable=True)
 
     def _summary_card(title, value_text, value_color, change_ctrl):
@@ -4306,7 +4608,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ft.Text(value_text, size=14.5, weight=ft.FontWeight.BOLD, color=value_color),
                 change_ctrl,
             ], spacing=2),
-            padding=10, border_radius=12, bgcolor="#0F172A", border=border.all(1, "#334155"), expand=True,
+            padding=10, border_radius=12, bgcolor=T["bg"], border=border.all(1, T["line"]), expand=True,
         )
 
     def render_monthly_report():
@@ -4323,12 +4625,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         report_body.controls.append(ft.Row([
             _summary_card("Net (Gelir − Gider)", format_tl(rep["net"]), net_col,
                           ft.Text(f"geçen ay: {format_tl(rep['prev_net'])}", size=10.5, color=TEXT_MUTED)),
-            _summary_card("Günlük ort. harcama", format_tl(rep["daily_avg"]), "white",
+            _summary_card("Günlük ort. harcama", format_tl(rep["daily_avg"]), T["text"],
                           ft.Text(f"{rep['count']} işlem • {rep['elapsed_days']}/{rep['days_in_month']} gün", size=10.5, color=TEXT_MUTED)),
         ], spacing=8))
 
         # Pasta grafiği
-        report_body.controls.append(ft.Text("🥧 Kategorilere Göre Harcama", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+        report_body.controls.append(ft.Text("🥧 Kategorilere Göre Harcama", size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]))
         slices = _pie_slices(rep)
         if not slices:
             report_body.controls.append(ft.Text("Bu ay kayıtlı gider yok.", size=12, color=TEXT_MUTED, italic=True))
@@ -4344,14 +4646,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 report_body.controls.append(ft.Column([
                     ft.Row([
                         ft.Container(width=12, height=12, bgcolor=col, border_radius=3),
-                        ft.Text(lbl, size=12, color="white", expand=True),
-                        ft.Text(f"{format_tl(val)}  %{pct * 100:.1f}", size=12, color="white", weight=ft.FontWeight.W_500),
+                        ft.Text(lbl, size=12, color=T["text"], expand=True),
+                        ft.Text(f"{format_tl(val)}  %{pct * 100:.1f}", size=12, color=T["text"], weight=ft.FontWeight.W_500),
                     ], spacing=8),
-                    ft.ProgressBar(value=pct, color=col, bgcolor="#334155", height=5),
+                    ft.ProgressBar(value=pct, color=col, bgcolor=T["line"], height=5),
                 ], spacing=3))
 
         # Geçen ayla karşılaştırma
-        report_body.controls.append(ft.Text(f"📊 {rep['prev_label']} ile Karşılaştırma", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+        report_body.controls.append(ft.Text(f"📊 {rep['prev_label']} ile Karşılaştırma", size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]))
         if not rep["categories"]:
             report_body.controls.append(ft.Text("Karşılaştırılacak gider yok.", size=12, color=TEXT_MUTED, italic=True))
         for c in rep["categories"]:
@@ -4364,21 +4666,21 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             report_body.controls.append(ft.Container(
                 content=ft.Row([
                     ft.Column([
-                        ft.Text(c["category"], size=12, color="white", weight=ft.FontWeight.W_500),
+                        ft.Text(c["category"], size=12, color=T["text"], weight=ft.FontWeight.W_500),
                         ft.Text(f"{format_tl(c['amount'])}  ←  {format_tl(c['prev'])}", size=10.5, color=TEXT_MUTED),
                     ], spacing=1, expand=True),
                     ft.Text(ch_txt, size=12, color=ch_col, weight=ft.FontWeight.BOLD),
                 ]),
-                padding=pad.symmetric(horizontal=10, vertical=6), border_radius=8, bgcolor="#0F172A",
-                border=border.all(1, "#334155"),
+                padding=pad.symmetric(horizontal=10, vertical=6), border_radius=8, bgcolor=T["bg"],
+                border=border.all(1, T["line"]),
             ))
 
         # En büyük harcamalar
         if rep["top_expenses"]:
-            report_body.controls.append(ft.Text("🔝 En Büyük 5 Harcama", size=13.5, weight=ft.FontWeight.BOLD, color="white"))
+            report_body.controls.append(ft.Text("🔝 En Büyük 5 Harcama", size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]))
             for t_ in rep["top_expenses"]:
                 report_body.controls.append(ft.Row([
-                    ft.Text(f"{t_['date'][8:10]}.{t_['date'][5:7]}  {t_['title']}", size=11.5, color="white", expand=True,
+                    ft.Text(f"{t_['date'][8:10]}.{t_['date'][5:7]}  {t_['title']}", size=11.5, color=T["text"], expand=True,
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                     ft.Text(format_tl(t_["amount"]), size=11.5, color=DANGER),
                 ]))
@@ -4392,14 +4694,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     monthly_report_dialog = ft.AlertDialog(
         title=ft.Row([
             ft.Icon(Icons.PIE_CHART, color=ACCENT, size=22),
-            ft.Text("Aylık Rapor", size=16, weight=ft.FontWeight.BOLD, color="white"),
+            ft.Text("Aylık Rapor", size=16, weight=ft.FontWeight.BOLD, color=T["text"]),
         ], spacing=8),
         content=ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.IconButton(icon=Icons.CHEVRON_LEFT, icon_color="white", tooltip="Önceki ay", on_click=lambda e: change_report_month(-1)),
+                    ft.IconButton(icon=Icons.CHEVRON_LEFT, icon_color=T["text"], tooltip="Önceki ay", on_click=lambda e: change_report_month(-1)),
                     ft.Container(content=report_month_label, expand=True, alignment=align.center),
-                    ft.IconButton(icon=Icons.CHEVRON_RIGHT, icon_color="white", tooltip="Sonraki ay", on_click=lambda e: change_report_month(1)),
+                    ft.IconButton(icon=Icons.CHEVRON_RIGHT, icon_color=T["text"], tooltip="Sonraki ay", on_click=lambda e: change_report_month(1)),
                 ]),
                 report_body,
                 ft.Row([
@@ -4592,55 +4894,55 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     reset_hub_dialog = ft.AlertDialog(
         title=ft.Row([
             ft.Icon(Icons.DELETE_SWEEP, color=DANGER, size=24),
-            ft.Text("Sıfırlama Merkezi", weight=ft.FontWeight.BOLD, color="white"),
+            ft.Text("Sıfırlama Merkezi", weight=ft.FontWeight.BOLD, color=T["text"]),
         ], spacing=8),
         content=ft.Container(
             content=ft.Column([
                 ft.Text("Sadece istediğiniz sekmeyi veya tüm uygulamayı sıfırlayabilirsiniz:", size=12.5, color=TEXT_MUTED),
-                ft.Divider(color="#334155"),
+                ft.Divider(color=T["line"]),
                 Button(
                     "🎯 Sadece Birikim Hedeflerini Sıfırla",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Birikim Hedeflerini Sıfırla", "Tüm birikim hedefleriniz silinecektir. Emin misiniz?", reset_goals_data))
                 ),
                 Button(
                     "📈 Sadece Yatırım Varlıklarını Sıfırla",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Yatırım Varlıklarını Sıfırla", "Eklediğiniz tüm yatırım varlıkları (Hisse, Fon, Kripto, Döviz, Altın vb.) silinecektir. Emin misiniz?", reset_investments_data))
                 ),
                 Button(
                     "💳 Sadece İşlem & Taksitleri Sıfırla",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("İşlemleri Sıfırla", "Tüm gelir, gider ve taksit geçmişiniz silinecektir. Emin misiniz?", reset_transactions_data))
                 ),
                 Button(
                     "📅 Sadece Abonelikleri Sıfırla",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Abonelikleri Sıfırla", "Tüm sabit gider ve abonelikleriniz silinecektir. Emin misiniz?", reset_subscriptions_data))
                 ),
                 Button(
                     "🤝 Sadece Bölüşüm & Alacakları Sıfırla",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Alacakları Sıfırla", "Tüm ortak harcama ve alacak kayıtlarınız silinecektir. Emin misiniz?", reset_receivables_data))
                 ),
                 Button(
                     "🏦 Sadece Banka & Kartları Sil",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Bankaları ve Kartları Sil", "Tanımlı tüm banka ve kredi kartı hesaplarınız silinecektir. Emin misiniz?", reset_accounts_data))
                 ),
                 Button(
                     "💰 Bakiyeleri ve Kart Borçlarını 0 ₺ Yap",
-                    bgcolor="#1E293B",
-                    color="white",
+                    bgcolor=T["card"],
+                    color=T["text"],
                     on_click=lambda e: (close_popup(reset_hub_dialog), confirm_action("Bakiyeleri & Borçları Sıfırla", "Bankalarınız ve kartlarınız silinmeyecek; yalnızca hesap bakiyeleri ve kredi kartı borçları 0,00 ₺ yapılacaktır. Emin misiniz?", reset_balances_only))
                 ),
-                ft.Divider(color="#334155"),
+                ft.Divider(color=T["line"]),
                 Button(
                     "⚠️ TÜM VERİLERİ SIFIRLA (Genel)",
                     bgcolor=DANGER,
@@ -4659,7 +4961,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     # 7. İNTERAKTİF AYLIK FİNANS TAKVİMİ & TARİH KALİBRASYONU
     cal_state = {"year": get_active_date().year, "month": get_active_date().month}
     cal_grid_container = ft.Column(spacing=6, tight=True)
-    cal_header_title = ft.Text("", size=16, weight=ft.FontWeight.BOLD, color="white")
+    cal_header_title = ft.Text("", size=16, weight=ft.FontWeight.BOLD, color=T["text"])
     cal_summary_subtitle = ft.Text("", size=11.5, color=ACCENT)
 
     def on_system_date_picker_change(e):
@@ -4741,9 +5043,9 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     has_sub = day_val in sub_days
                     is_past = (y == active_d.year and m == active_d.month and day_val < active_d.day)
 
-                    bg = ACCENT if is_today else ("#312E81" if has_sub else ("#0F172A" if is_past else "#1E293B"))
-                    txt_color = "white" if (is_today or has_sub or not is_past) else "#64748B"
-                    bdr = border.all(1.5, "white" if is_today else ("#F59E0B" if has_sub else "#334155"))
+                    bg = ACCENT if is_today else ("#312E81" if has_sub else (T["bg"] if is_past else T["card"]))
+                    txt_color = "white" if (is_today or has_sub) else (T["text"] if not is_past else "#64748B")
+                    bdr = border.all(1.5, "white" if is_today else ("#F59E0B" if has_sub else T["line"]))
 
                     week_cells.append(
                         ft.Container(
@@ -4789,16 +5091,16 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         title=ft.Row([
             cal_header_title,
             ft.Row([
-                ft.IconButton(icon=Icons.CHEVRON_LEFT, icon_color="white", icon_size=20, tooltip="Önceki Ay", on_click=lambda e: change_cal_month(-1)),
-                ft.IconButton(icon=Icons.CHEVRON_RIGHT, icon_color="white", icon_size=20, tooltip="Sonraki Ay", on_click=lambda e: change_cal_month(1)),
+                ft.IconButton(icon=Icons.CHEVRON_LEFT, icon_color=T["text"], icon_size=20, tooltip="Önceki Ay", on_click=lambda e: change_cal_month(-1)),
+                ft.IconButton(icon=Icons.CHEVRON_RIGHT, icon_color=T["text"], icon_size=20, tooltip="Sonraki Ay", on_click=lambda e: change_cal_month(1)),
             ], spacing=0)
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
         content=ft.Container(
             content=ft.Column([
                 cal_summary_subtitle,
-                ft.Divider(color="#334155"),
+                ft.Divider(color=T["line"]),
                 cal_grid_container,
-                ft.Divider(color="#334155"),
+                ft.Divider(color=T["line"]),
                 ft.Text("💡 İpucu: Cihazınızın tarihi farklıysa takvimden bugünün gününe dokunarak uygulamayı anında senkronize edebilirsiniz.", size=11, color=TEXT_MUTED),
             ], tight=True, spacing=8),
             width=340,
@@ -4870,8 +5172,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             inv_quantity_input.value = str(int(q_v)) if q_v == int(q_v) else str(q_v).rstrip("0").rstrip(".")
             inv_unit_input.value = str(edit_item.get("unit") or "Adet")
             inv_asset_dialog.title = ft.Row([
-                ft.Icon(Icons.EDIT, color="#38BDF8", size=22),
-                ft.Text("Yatırım Varlığını Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+                ft.Icon(Icons.EDIT, color=T["info"], size=22),
+                ft.Text("Yatırım Varlığını Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
             ], spacing=8)
         else:
             active_inv_edit["id"] = None
@@ -4887,7 +5189,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             inv_unit_input.value = default_u
             inv_asset_dialog.title = ft.Row([
                 ft.Icon(Icons.ADD_CHART, color=ACCENT, size=22),
-                ft.Text("Yeni Yatırım Varlığı Ekle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+                ft.Text("Yeni Yatırım Varlığı Ekle", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
             ], spacing=8)
         show_popup(inv_asset_dialog)
 
@@ -4952,7 +5254,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     inv_asset_dialog = ft.AlertDialog(
         title=ft.Row([
             ft.Icon(Icons.ADD_CHART, color=ACCENT, size=24),
-            ft.Text("Yatırım Varlığı Ekle / Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+            ft.Text("Yatırım Varlığı Ekle / Düzenle", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
         ], spacing=8),
         content=ft.Container(
             content=ft.Column([
@@ -5011,14 +5313,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         if direction == "to_pool":
             inv_pool_dialog.title = ft.Row([
                 ft.Icon(Icons.TRENDING_UP, color=ACCENT, size=22),
-                ft.Text("Yatırım Havuzuna Bütçe Ayır", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+                ft.Text("Yatırım Havuzuna Bütçe Ayır", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
             ], spacing=8)
             inv_pool_source_dropdown.label = "Tutarın Düşüleceği Ana Nakit/Banka Hesabı"
             inv_pool_info_label.value = f"💼 Mevcut Yatırım Havuzu: {format_tl(current_pool)}\nSeçtiğiniz hesaptan düşülen tutar ana harcama bütçenizden ayrılarak Yatırım Havuzuna aktarılır."
         else:
             inv_pool_dialog.title = ft.Row([
                 ft.Icon(Icons.SWAP_HORIZ, color=WARNING, size=22),
-                ft.Text("Yatırım Havuzundan Nakde Aktar", size=15.5, weight=ft.FontWeight.BOLD, color="white")
+                ft.Text("Yatırım Havuzundan Nakde Aktar", size=15.5, weight=ft.FontWeight.BOLD, color=T["text"])
             ], spacing=8)
             inv_pool_source_dropdown.label = "Tutarın Ekleneceği Ana Nakit/Banka Hesabı"
             inv_pool_info_label.value = f"💼 Mevcut Yatırım Havuzu: {format_tl(current_pool)}\nYatırım havuzundaki tutarı tekrar ana harcama hesabınıza geri aktarabilirsiniz."
@@ -5118,6 +5420,128 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             ACCENT if not new_masked else "#6366F1"
         )
         page.update()
+
+    # ==========================================
+    # 10B. KOYU / AÇIK TEMA DEĞİŞTİRME (tek tık; seçim SQLite'ta saklanır, uygulama aynı temayla açılır)
+    # ==========================================
+    _bot_pending = {"action": None}
+
+    def toggle_theme(e=None):
+        set_theme_mode("dark" if IS_LIGHT else "light")
+        _APP_RESTORE["tab"] = current_tab_index
+        try:
+            stack = getattr(getattr(page, "_dialogs", None), "controls", None)
+            if stack is not None:
+                for d in list(stack):
+                    try:
+                        d.open = False
+                    except Exception:
+                        pass
+                stack.clear()
+        except Exception:
+            pass
+        try:
+            page.overlay.clear()
+        except Exception:
+            pass
+        page.controls.clear()
+        page.navigation_bar = None
+        page.floating_action_button = None
+        try:
+            page.update()
+        except Exception:
+            pass
+        main(page)
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    def theme_toggle_button():
+        return ft.IconButton(
+            icon=Icons.DARK_MODE if IS_LIGHT else Icons.LIGHT_MODE,
+            icon_color=GOLD,
+            tooltip="Koyu / Açık Tema Değiştir",
+            on_click=toggle_theme,
+        )
+
+    # ==========================================
+    # 10C. ÖZELLİKLER MENÜSÜ: Aranan her özelliğe tek dokunuşla ulaşım
+    # ==========================================
+    def go_to_tab(idx: int):
+        nonlocal current_tab_index
+        current_tab_index = idx
+        try:
+            page.navigation_bar.selected_index = idx
+        except Exception:
+            pass
+        render_current_view()
+        page.update()
+
+    def _menu_action(fn):
+        def _h(e=None):
+            close_popup(feature_menu_dialog, reset=False)
+            fn()
+        return _h
+
+    def _menu_item(icon, color, title, subtitle, fn):
+        return ft.Container(
+            content=ft.Row([
+                ft.Container(content=ft.Icon(icon, color=color, size=20), width=36, height=36,
+                             border_radius=10, bgcolor=T["bg"], alignment=ft.Alignment(0, 0)),
+                ft.Column([
+                    ft.Text(title, size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
+                    ft.Text(subtitle, size=10.5, color=TEXT_MUTED),
+                ], spacing=1, expand=True, tight=True),
+                ft.Icon(Icons.CHEVRON_RIGHT, color=TEXT_MUTED, size=18),
+            ], spacing=10),
+            padding=pad.symmetric(horizontal=10, vertical=8),
+            border_radius=12,
+            bgcolor=T["card"],
+            border=border.all(1, T["line"]),
+            on_click=_menu_action(fn),
+        )
+
+    def _menu_section(title):
+        return ft.Text(title, size=11, weight=ft.FontWeight.BOLD, color=ACCENT)
+
+    def open_receipt_scan_from_menu():
+        refresh_account_dropdown()
+        show_popup(add_transaction_dialog)
+        open_real_camera_and_scan()
+
+    def open_feature_menu(e=None):
+        show_popup(feature_menu_dialog)
+
+    feature_menu_dialog = ft.AlertDialog(
+        title=ft.Row([ft.Icon(Icons.APPS, color=ACCENT, size=22),
+                      ft.Text("Tüm Özellikler", size=16, weight=ft.FontWeight.BOLD, color=T["text"])], spacing=8),
+        content=ft.Container(width=360, height=470, content=ft.Column([
+            _menu_section("PARA & HESAPLAR"),
+            _menu_item(Icons.ACCOUNT_BALANCE_WALLET, ACCENT, "Bakiye & Hesaplar", "Nakit / banka bakiyeleri • Panel", lambda: go_to_tab(0)),
+            _menu_item(Icons.SPEED, WARNING, "Günlük Harcama Limiti", "Bugün güvenle harcayabileceğin tutar • Panel", lambda: go_to_tab(0)),
+            _menu_item(Icons.CREDIT_CARD, DANGER, "Kredi Kartları", "Limit, dönem borcu, hesap kesim & son ödeme • Panel", lambda: go_to_tab(0)),
+            _menu_item(Icons.RECEIPT_LONG, PRIMARY, "İşlemler & Taksitler", "Gelir / gider geçmişi • İşlemler", lambda: go_to_tab(1)),
+            _menu_section("OTOMATİK & BİRİKİM"),
+            _menu_item(Icons.CALENDAR_MONTH, T["info"], "Otomatik Abonelikler", "Aylık otomatik ödemeler • Abonelik", lambda: go_to_tab(2)),
+            _menu_item(Icons.HANDSHAKE, T["indigo"], "Ortak Harcama / Bölüşüm", "Arkadaşlarla hesap bölüşme • Bölüşüm", lambda: go_to_tab(3)),
+            _menu_item(Icons.SAVINGS, GOLD, "Yatırım Havuzu & Varlıklar", "Nakit ↔ havuz, altın, döviz, hisse, özel varlık • Birikim", lambda: go_to_tab(4)),
+            _menu_section("TARAMA & RAPOR"),
+            _menu_item(Icons.CAMERA_ALT, ACCENT, "Fiş Okuma (Kamera / Galeri)", "Fişi çek veya seç, tutar otomatik dolsun", open_receipt_scan_from_menu),
+            _menu_item(Icons.PICTURE_AS_PDF, DANGER, "PDF Ekstre / Hesap Dökümü", "Banka ekstresini toplu işle", open_statement_analyzer_dialog),
+            _menu_item(Icons.PIE_CHART, PRIMARY, "Aylık Rapor", "Pasta grafik, geçen ayla kıyas, PDF / Excel", open_monthly_report_dialog),
+            _menu_section("AYARLAR & ASİSTAN"),
+            _menu_item(Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY, WARNING,
+                       "Gizlilik Modu (****)", "Tüm tutarları gizle / göster", toggle_privacy_mode),
+            _menu_item(Icons.DARK_MODE if IS_LIGHT else Icons.LIGHT_MODE, GOLD,
+                       "Koyu Temaya Geç" if IS_LIGHT else "Açık Temaya Geç", "Tema seçimin kaydedilir", toggle_theme),
+            _menu_item(Icons.SMART_TOY, GOLD, "FinansKoç Asistan Botu", "Yazarak işlem ekle, sor, her menüye ulaş • Asistan", lambda: go_to_tab(5)),
+        ], spacing=6, scroll=ft.ScrollMode.AUTO)),
+        actions=[TextButton("Kapat", on_click=lambda e: close_popup(feature_menu_dialog, reset=False))],
+    )
+
+    def feature_menu_button():
+        return ft.IconButton(icon=Icons.APPS, icon_color=ACCENT, tooltip="Tüm Özellikler Menüsü", on_click=open_feature_menu)
 
     # ==========================================
     # 11. FİNANSKOÇ ASİSTAN BOTU (ÇEVRİMDIŞI DOĞAL DİL KOMUT AYRIŞTIRICI / OFFLINE NLP ENGINE)
@@ -5239,6 +5663,42 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         today_str = today_dt.strftime("%Y-%m-%d")
 
         try:
+            # ----------------------------------------------------
+            # INTENT 0: TEMA, ÖZELLİK MENÜSÜ VE EKRANLARA GİTME
+            # ----------------------------------------------------
+            if "tema" in low or "karanlık mod" in low or "aydınlık mod" in low:
+                want_light = any(k in low for k in ["açık", "aydınlık", "beyaz", "light"])
+                want_dark = any(k in low for k in ["koyu", "karanlık", "siyah", "dark"])
+                target = "light" if want_light and not want_dark else ("dark" if want_dark and not want_light else ("dark" if IS_LIGHT else "light"))
+                if (target == "light") == IS_LIGHT:
+                    return f"🎨 Zaten **{'Açık' if IS_LIGHT else 'Koyu'} Tema** kullanıyorsun."
+                _bot_pending["action"] = ("theme", None)
+                return f"🎨 **{'Açık' if target == 'light' else 'Koyu'} Tema**ya geçiliyor... Seçimin kaydedildi, uygulama bir sonraki açılışta da bu temayla başlayacak."
+            if any(k in low for k in ["menü", "menu", "özellikler", "neler yapabilirsin", "ne yapabilirsin"]):
+                _bot_pending["action"] = ("menu", None)
+                return "📋 **Tüm Özellikler** menüsü açılıyor: bakiye, günlük limit, kredi kartları, abonelikler, yatırım havuzu, fiş/PDF okuma, gizlilik ve tema tek listede."
+            _nav = [
+                (["panel", "ana sayfa", "ana ekran", "özet"], 0, "Panel"),
+                (["işlemler", "geçmiş", "taksit"], 1, "İşlemler"),
+                (["abonelikler", "abonelik ekran", "abonelik sekme"], 2, "Abonelik"),
+                (["bölüşüm", "alacak ekran", "ortak harcama ekran"], 3, "Bölüşüm"),
+                (["birikim", "yatırım havuzu ekran", "varlıklar", "portföy ekran"], 4, "Birikim"),
+            ]
+            if any(k in low for k in ["git", "aç", "göster", "geç"]) and not re.search(r"\d", low) and not any(k in low for k in ["ekle", "hedef", "harca", "aktar", "yaz", "kaydet", "gizli"]):
+                for keys, idx, name in _nav:
+                    if any(k in low for k in keys):
+                        _bot_pending["action"] = ("tab", idx)
+                        return f"➡️ **{name}** ekranına gidiliyor..."
+                if any(k in low for k in ["fiş", "kamera"]):
+                    _bot_pending["action"] = ("receipt", None)
+                    return "📸 Fiş okuma açılıyor: fişi kamerayla çekebilir veya galeriden seçebilirsin."
+                if any(k in low for k in ["ekstre", "pdf", "hesap dökümü"]):
+                    _bot_pending["action"] = ("statement", None)
+                    return "📄 PDF ekstre / hesap dökümü analizi açılıyor."
+                if "rapor" in low:
+                    _bot_pending["action"] = ("report", None)
+                    return "📊 Aylık rapor açılıyor."
+
             # ----------------------------------------------------
             # INTENT 1: GİZLİLİK MODU (AÇ / KAPAT / MASKELE)
             # ----------------------------------------------------
@@ -6064,13 +6524,13 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             content=ft.Column([
                                 ft.Row([
                                     ft.Text("Sen", size=10, color=GOLD, weight=ft.FontWeight.BOLD),
-                                    ft.Text(time_lbl, size=9.5, color="#CBD5E1"),
+                                    ft.Text(time_lbl, size=9.5, color=T["text2"]),
                                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, spacing=10),
-                                ft.Text(display_msg, size=13, color="white", selectable=True),
+                                ft.Text(display_msg, size=13, color=T["text"], selectable=True),
                             ], spacing=3, tight=True),
                             padding=pad.symmetric(horizontal=13, vertical=10),
                             border_radius=14,
-                            bgcolor="#1E293B",
+                            bgcolor=T["card"],
                             border=border.all(1.2, GOLD),
                             width=295,
                         )
@@ -6092,12 +6552,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                     display_msg,
                                     selectable=True,
                                     extension_set=ft.MarkdownExtensionSet.GITHUB_WEB
-                                ) if hasattr(ft, "Markdown") else ft.Text(display_msg, size=12.5, color="#F8FAFC"),
+                                ) if hasattr(ft, "Markdown") else ft.Text(display_msg, size=12.5, color=T["text"]),
                             ], spacing=4, tight=True),
                             padding=pad.symmetric(horizontal=13, vertical=10),
                             border_radius=14,
-                            bgcolor="#0F172A",
-                            border=border.all(1, "#334155"),
+                            bgcolor=T["bg"],
+                            border=border.all(1, T["line"]),
                             width=315,
                         )
                     ], alignment=ft.MainAxisAlignment.START)
@@ -6109,10 +6569,10 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     modal_chat_input = ft.TextField(
         hint_text="Komut yazın (Örn: Bugün markete 450 TL harcadım)...",
         border_radius=12,
-        bgcolor="#0F172A",
+        bgcolor=T["bg"],
         border_color=GOLD,
         focused_border_color=GOLD,
-        color="white",
+        color=T["text"],
         text_size=13,
         expand=True,
     )
@@ -6128,6 +6588,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         cmd = (raw_cmd_text or "").strip()
         if not cmd:
             return
+        _bot_pending["action"] = None
         save_assistant_message("user", cmd)
         bot_reply = process_assistant_nlp_command(cmd)
         save_assistant_message("bot", bot_reply)
@@ -6135,6 +6596,25 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         if from_modal:
             refresh_assistant_modal_messages()
         page.update()
+        action = _bot_pending.get("action")
+        _bot_pending["action"] = None
+        if not action:
+            return
+        kind, arg = action
+        if from_modal and kind != "theme":
+            close_popup(assistant_chat_dialog, reset=False)
+        if kind == "theme":
+            toggle_theme()
+        elif kind == "menu":
+            open_feature_menu()
+        elif kind == "tab":
+            go_to_tab(arg)
+        elif kind == "receipt":
+            open_receipt_scan_from_menu()
+        elif kind == "statement":
+            open_statement_analyzer_dialog()
+        elif kind == "report":
+            open_monthly_report_dialog()
 
     def on_modal_chat_submit(e=None):
         txt = (modal_chat_input.value or "").strip()
@@ -6150,7 +6630,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         show_popup(assistant_chat_dialog)
 
     assistant_chat_dialog = ft.AlertDialog(
-        bgcolor="#111827",
+        bgcolor=T["card"],
         title=ft.Row([
             ft.Row([
                 ft.Icon(Icons.SMART_TOY, color=GOLD, size=22),
@@ -6183,7 +6663,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     expand=True,
                     padding=6,
                     border_radius=12,
-                    bgcolor="#1E293B",
+                    bgcolor=T["card"],
                     border=border.all(1, GOLD)
                 ),
                 ft.Row([
@@ -6209,7 +6689,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         ),
         actions=[
             TextButton("Tam Ekran Asistan Sekmesine Git", on_click=lambda e: (close_popup(assistant_chat_dialog), switch_to_assistant_tab())),
-            Button("Kapat", bgcolor="#334155", color="white", on_click=lambda e: close_popup(assistant_chat_dialog)),
+            Button("Kapat", bgcolor=T["line"], color=T["text"], on_click=lambda e: close_popup(assistant_chat_dialog)),
         ]
     )
 
@@ -6274,7 +6754,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     padding=14,
                     border_radius=12,
                     bgcolor=CARD_BG,
-                    border=border.all(1, "#334155"),
+                    border=border.all(1, T["line"]),
                     on_click=lambda e: open_add_account_modal("Banka")
                 )
             )
@@ -6295,7 +6775,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             usage_ratio = min(1.0, c_debt / t_limit) if t_limit > 0 else 0.0
             usage_pct = int(usage_ratio * 100)
             bar_color = DANGER if usage_pct >= 80 else (WARNING if usage_pct >= 50 else ACCENT)
-            due_badge_color = DANGER if (p_debt > 0 and days_to_due <= 3) else (WARNING if (p_debt > 0 and days_to_due <= 7) else "#334155")
+            due_badge_color = DANGER if (p_debt > 0 and days_to_due <= 3) else (WARNING if (p_debt > 0 and days_to_due <= 7) else T["line"])
 
             cc_widgets.append(
                 ft.Container(
@@ -6343,18 +6823,18 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         ft.Row([
                             ft.Container(
                                 content=ft.Row([
-                                    ft.Icon(Icons.CONTENT_CUT, color="#38BDF8", size=14),
+                                    ft.Icon(Icons.CONTENT_CUT, color=T["info"], size=14),
                                     ft.Text(
                                         f"Hesap Kesim: Ayın {c_day}'i " + ("(Bugün!)" if days_to_cutoff == 0 else f"({days_to_cutoff} gün)"),
                                         size=10.5,
-                                        color="#E2E8F0",
+                                        color=T["text"],
                                         weight=ft.FontWeight.W_600
                                     ),
                                 ], spacing=4),
                                 padding=pad.symmetric(horizontal=8, vertical=5),
                                 border_radius=8,
-                                bgcolor="#0F172A",
-                                border=border.all(1, "#334155"),
+                                bgcolor=T["bg"],
+                                border=border.all(1, T["line"]),
                                 expand=True,
                             ),
                             ft.Container(
@@ -6363,13 +6843,13 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                     ft.Text(
                                         f"Son Ödeme: Ayın {d_day}'i " + ("(Bugün!)" if days_to_due == 0 else f"({days_to_due} gün)"),
                                         size=10.5,
-                                        color="white",
+                                        color="white" if (p_debt > 0 and days_to_due <= 7) else T["text"],
                                         weight=ft.FontWeight.W_600
                                     ),
                                 ], spacing=4),
                                 padding=pad.symmetric(horizontal=8, vertical=5),
                                 border_radius=8,
-                                bgcolor=due_badge_color if (p_debt > 0 and days_to_due <= 7) else "#0F172A",
+                                bgcolor=due_badge_color if (p_debt > 0 and days_to_due <= 7) else T["bg"],
                                 border=border.all(1, due_badge_color),
                                 expand=True,
                             ),
@@ -6380,23 +6860,23 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ft.Container(
                                 content=ft.Column([
                                     ft.Text("TOPLAM LİMİT", size=9.5, color=TEXT_MUTED, weight=ft.FontWeight.BOLD),
-                                    ft.Text(format_tl(t_limit), size=13.5, weight=ft.FontWeight.BOLD, color="#E2E8F0"),
+                                    ft.Text(format_tl(t_limit), size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]),
                                 ], spacing=3),
                                 padding=9,
                                 border_radius=10,
-                                bgcolor="#0F172A",
-                                border=border.all(1, "#334155"),
+                                bgcolor=T["bg"],
+                                border=border.all(1, T["line"]),
                                 expand=True,
                             ),
                             ft.Container(
                                 content=ft.Column([
                                     ft.Text("GÜNCEL BORÇ", size=9.5, color=DANGER if c_debt > 0 else TEXT_MUTED, weight=ft.FontWeight.BOLD),
-                                    ft.Text(format_tl(c_debt), size=13.5, weight=ft.FontWeight.BOLD, color=DANGER if c_debt > 0 else "#E2E8F0"),
+                                    ft.Text(format_tl(c_debt), size=13.5, weight=ft.FontWeight.BOLD, color=DANGER if c_debt > 0 else T["text"]),
                                 ], spacing=3),
                                 padding=9,
                                 border_radius=10,
-                                bgcolor="#0F172A",
-                                border=border.all(1, DANGER if c_debt > 0 else "#334155"),
+                                bgcolor=T["bg"],
+                                border=border.all(1, DANGER if c_debt > 0 else T["line"]),
                                 expand=True,
                             ),
                             ft.Container(
@@ -6406,19 +6886,19 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                 ], spacing=3),
                                 padding=9,
                                 border_radius=10,
-                                bgcolor="#0F172A",
+                                bgcolor=T["bg"],
                                 border=border.all(1, "#10B981"),
                                 expand=True,
                             ),
                         ], spacing=6),
 
-                        ft.ProgressBar(value=usage_ratio, color=bar_color, bgcolor="#0F172A"),
+                        ft.ProgressBar(value=usage_ratio, color=bar_color, bgcolor=T["line"]),
 
                         # BU AY ÖDENECEK DÖNEM BORCU vs İLERİ AYLAR TAKSİT BLOKESİ AYRIMI
                         ft.Container(
                             content=ft.Column([
                                 ft.Row([
-                                    ft.Text("💳 Bu Ay Ödenecek Dönem Borcu:", size=11.5, color="white", weight=ft.FontWeight.W_500),
+                                    ft.Text("💳 Bu Ay Ödenecek Dönem Borcu:", size=11.5, color=T["text"], weight=ft.FontWeight.W_500),
                                     ft.Text(format_tl(p_debt), size=13, weight=ft.FontWeight.BOLD, color=DANGER if p_debt > 0 else ACCENT),
                                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                                 ft.Row([
@@ -6428,8 +6908,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ], spacing=4),
                             padding=10,
                             border_radius=10,
-                            bgcolor="#0F172A",
-                            border=border.all(1, "#334155"),
+                            bgcolor=T["bg"],
+                            border=border.all(1, T["line"]),
                         ),
 
                         ft.Row([
@@ -6442,8 +6922,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ),
                             Button(
                                 "💰 Dönem Borcu Öde",
-                                bgcolor="#065F46" if c_debt > 0 else "#334155",
-                                color="white",
+                                bgcolor="#065F46" if c_debt > 0 else T["line"],
+                                color="white" if c_debt > 0 else T["text"],
                                 expand=True,
                                 on_click=lambda e, cid=cc["id"], cname=cc["name"], cdebt=c_debt, pdebt=p_debt: open_pay_cc_dialog(cid, cname, cdebt, pdebt) if c_debt > 0 else notify("Bu kartın borcu bulunmuyor! ✨", ACCENT)
                             ),
@@ -6464,13 +6944,13 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             cc_widgets.append(
                 ft.Container(
                     content=ft.Row([
-                        ft.Icon(Icons.ADD_CARD, color="#818CF8", size=22),
+                        ft.Icon(Icons.ADD_CARD, color=T["indigo"], size=22),
                         ft.Text("Henüz kredi kartı tanımlanmadı. Toplam ve kullanılabilir limit takibi için ekleyin.", size=12, color=TEXT_MUTED, expand=True)
                     ], spacing=10),
                     padding=14,
                     border_radius=12,
                     bgcolor=CARD_BG,
-                    border=border.all(1, "#334155"),
+                    border=border.all(1, T["line"]),
                     on_click=lambda e: open_add_account_modal("Kredi Kartı")
                 )
             )
@@ -6479,12 +6959,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             ft.Container(
                 content=ft.Row([
                     ft.Icon(Icons.AUTO_AWESOME, color="#F59E0B", size=22),
-                    ft.Text(adv, size=12.5, color="#E2E8F0", expand=True)
+                    ft.Text(adv, size=12.5, color=T["text"], expand=True)
                 ], vertical_alignment=ft.CrossAxisAlignment.START),
                 padding=10,
                 border_radius=10,
-                bgcolor="#1E293B",
-                border=border.all(1, "#334155")
+                bgcolor=T["card"],
+                border=border.all(1, T["line"])
             ) for adv in metrics["advice"]
         ]
 
@@ -6505,7 +6985,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                     padding=pad.symmetric(horizontal=7, vertical=2),
                                     border_radius=6
                                 ),
-                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color="white"),
+                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]),
                             ], spacing=6),
                         ], spacing=2, expand=True),
                         ft.Row([
@@ -6517,7 +6997,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ),
                             ft.IconButton(
                                 icon=Icons.EDIT,
-                                icon_color="#94A3B8",
+                                icon_color=T["muted"],
                                 icon_size=16,
                                 tooltip="Miktarı / Varlığı Düzenle",
                                 on_click=lambda e, item=dict(inv): open_investment_asset_dialog(edit_item=item)
@@ -6537,8 +7017,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=pad.symmetric(horizontal=12, vertical=8),
                     border_radius=10,
-                    bgcolor="#1E293B",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"])
                 )
             )
 
@@ -6556,8 +7036,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], spacing=8),
                     padding=12,
                     border_radius=10,
-                    bgcolor="#1E293B",
-                    border=border.all(1, "#334155"),
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"]),
                     on_click=lambda e: open_investment_asset_dialog()
                 )
             )
@@ -6576,7 +7056,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                 ft.Icon(Icons.CALENDAR_MONTH, color=ACCENT, size=15),
                                 ft.Text(f"{format_turkish_date(active_today)} ({m_name}: {m_total_days} Gün)", size=12, color=ACCENT, weight=ft.FontWeight.W_600),
                             ], spacing=4),
-                            ft.Text("Finansal Durumun", size=20, weight=ft.FontWeight.BOLD, color="white"),
+                            ft.Text("Finansal Durumun", size=20, weight=ft.FontWeight.BOLD, color=T["text"]),
                         ], spacing=2),
                         ft.Row([
                             ft.IconButton(
@@ -6587,10 +7067,12 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ),
                             ft.IconButton(
                                 icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
-                                icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                                icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else T["text"],
                                 tooltip="Gizlilik Modu: Tüm Bakiye, Varlık ve İşlem Tutarlarını Gizle / Göster (****)",
                                 on_click=toggle_privacy_mode
                             ),
+                            theme_toggle_button(),
+                            feature_menu_button(),
                             ft.IconButton(
                                 icon=Icons.ANALYTICS,
                                 icon_color=ACCENT,
@@ -6599,7 +7081,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ),
                             ft.IconButton(
                                 icon=Icons.CALENDAR_MONTH,
-                                icon_color="#818CF8",
+                                icon_color=T["indigo"],
                                 tooltip="Aylık Takvim & Tarih Ayarı",
                                 on_click=open_calendar_dialog
                             ),
@@ -6636,7 +7118,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                 )
                             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                             ft.Row([
-                                ft.Text(format_tl(metrics["daily_safe_limit"]), size=26, weight=ft.FontWeight.BOLD, color="white"),
+                                ft.Text(format_tl(metrics["daily_safe_limit"]), size=26, weight=ft.FontWeight.BOLD, color=T["text"]),
                                 ft.Container(
                                     content=ft.Text(
                                         "🟢 Güvenli Bölge" if metrics["daily_safe_limit"] > 500 else ("🟡 Kontrollü Harca" if metrics["daily_safe_limit"] > 150 else "🔴 Kritik Limit"),
@@ -6667,16 +7149,16 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                         ft.Text("📅 Bekleyen Otomatik Abonelikler:", size=11, color=TEXT_MUTED),
                                         ft.Text(f"-{format_tl(metrics['upcoming_subs'])}", size=11.5, weight=ft.FontWeight.BOLD, color=WARNING if metrics["upcoming_subs"] > 0 else TEXT_MUTED),
                                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                                    ft.Divider(color="#334155", height=6),
+                                    ft.Divider(color=T["line"], height=6),
                                     ft.Row([
-                                        ft.Text(f"🛡️ Kalan {rem_days} Gün İçin Net Güvenli Bütçe:", size=11, color="white", weight=ft.FontWeight.W_600),
-                                        ft.Text(format_tl(metrics["safe_budget"]), size=12, weight=ft.FontWeight.BOLD, color="white"),
+                                        ft.Text(f"🛡️ Kalan {rem_days} Gün İçin Net Güvenli Bütçe:", size=11, color=T["text"], weight=ft.FontWeight.W_600),
+                                        ft.Text(format_tl(metrics["safe_budget"]), size=12, weight=ft.FontWeight.BOLD, color=T["text"]),
                                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                                 ], spacing=3),
                                 padding=10,
                                 border_radius=10,
-                                bgcolor="#0F172A",
-                                border=border.all(1, "#334155")
+                                bgcolor=T["bg"],
+                                border=border.all(1, T["line"])
                             ),
                             ft.Text(
                                 "ℹ️ Kredi kartı limiti borçlanma yetkisidir, nakit bakiyeye eklenmez. Günlük limitiniz kalan nakit paranızdan kart dönem borcu ve sabit giderler düşülerek hesaplanır.",
@@ -6686,8 +7168,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         ], spacing=8),
                         padding=16,
                         border_radius=16,
-                        bgcolor="#1E293B",
-                        border=border.all(1, "#334155")
+                        bgcolor=T["card"],
+                        border=border.all(1, T["line"])
                     ),
                 ], spacing=12),
                 padding=pad.only(left=16, right=16, top=16)
@@ -6697,7 +7179,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             ft.Container(
                 content=ft.Column([
                     ft.Row([
-                        ft.Text("Nakit & Banka Hesaplarım", size=15, weight=ft.FontWeight.BOLD, color="white"),
+                        ft.Text("Nakit & Banka Hesaplarım", size=15, weight=ft.FontWeight.BOLD, color=T["text"]),
                         ft.Text(f"Toplam Nakit: {format_tl(metrics['liquid_assets'])}", size=12, color=ACCENT, weight=ft.FontWeight.BOLD)
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     ft.Row(acc_cards, scroll=ft.ScrollMode.AUTO, spacing=10)
@@ -6711,13 +7193,13 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     content=ft.Column([
                         ft.Row([
                             ft.Row([
-                                ft.Icon(Icons.SAVINGS, color="#38BDF8", size=20),
+                                ft.Icon(Icons.SAVINGS, color=T["info"], size=20),
                                 ft.Column([
-                                    ft.Text("Yatırım İçin Ayrılan Bütçe Havuzu", size=14, weight=ft.FontWeight.BOLD, color="white"),
+                                    ft.Text("Yatırım İçin Ayrılan Bütçe Havuzu", size=14, weight=ft.FontWeight.BOLD, color=T["text"]),
                                     ft.Text("Ana harcama bütçesinden ve günlük limitten ayrı tutulur", size=10, color=TEXT_MUTED),
                                 ], spacing=1),
                             ], spacing=8),
-                            ft.Text(format_tl(metrics["investment_pool"]), size=17, weight=ft.FontWeight.BOLD, color="#38BDF8"),
+                            ft.Text(format_tl(metrics["investment_pool"]), size=17, weight=ft.FontWeight.BOLD, color=T["info"]),
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         ft.Row([
                             Button(
@@ -6729,8 +7211,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ),
                             Button(
                                 "↩️ Havuzdan Nakde Çek",
-                                bgcolor="#334155",
-                                color="white",
+                                bgcolor=T["line"],
+                                color=T["text"],
                                 expand=True,
                                 on_click=lambda e: open_investment_pool_dialog("to_cash")
                             ),
@@ -6738,7 +7220,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], spacing=10),
                     padding=14,
                     border_radius=14,
-                    bgcolor="#0F172A",
+                    bgcolor=T["bg"],
                     border=border.all(1, "#0284C7")
                 ),
                 padding=pad.symmetric(horizontal=16, vertical=4)
@@ -6752,7 +7234,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ft.Row([
                                 ft.Icon(Icons.ADD_CHART, color=ACCENT, size=20),
                                 ft.Column([
-                                    ft.Text("Yatırım Varlıklarım (Miktar / Adet)", size=14, weight=ft.FontWeight.BOLD, color="white"),
+                                    ft.Text("Yatırım Varlıklarım (Miktar / Adet)", size=14, weight=ft.FontWeight.BOLD, color=T["text"]),
                                     ft.Text("Fiyat takibi yoktur • Hisse, Fon, Kripto, Döviz, Altın vb. adet/miktar listesi", size=10, color=TEXT_MUTED),
                                 ], spacing=1),
                             ], spacing=8),
@@ -6762,8 +7244,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], spacing=10),
                     padding=14,
                     border_radius=14,
-                    bgcolor="#0F172A",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["bg"],
+                    border=border.all(1, T["line"])
                 ),
                 padding=pad.symmetric(horizontal=16, vertical=4)
             ),
@@ -6773,8 +7255,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 content=ft.Column([
                     ft.Row([
                         ft.Row([
-                            ft.Icon(Icons.CREDIT_CARD, color="#818CF8", size=18),
-                            ft.Text("Kredi Kartlarım", size=15, weight=ft.FontWeight.BOLD, color="white"),
+                            ft.Icon(Icons.CREDIT_CARD, color=T["indigo"], size=18),
+                            ft.Text("Kredi Kartlarım", size=15, weight=ft.FontWeight.BOLD, color=T["text"]),
                         ], spacing=6),
                         TextButton(
                             "+ Kart Ekle",
@@ -6794,14 +7276,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                 ft.Icon(Icons.SMART_TOY, color=GOLD, size=24),
                                 ft.Column([
                                     ft.Text("🤖 FinansKoç Asistan Botu (Sohbet İle İşlem Yap)", size=13.5, weight=ft.FontWeight.BOLD, color=GOLD),
-                                    ft.Text("Menülerde gezmeden yazın: 'Bugün markete 450 TL harcadım', 'Bugün ne kadar harcayabilirim?'", size=10.5, color="#E2E8F0"),
+                                    ft.Text("Menülerde gezmeden yazın: 'Bugün markete 450 TL harcadım', 'Bugün ne kadar harcayabilirim?'", size=10.5, color=T["text"]),
                                 ], spacing=1, expand=True),
                             ], spacing=10, expand=True),
                             Button("💬 Sohbeti Aç", bgcolor=GOLD, color="#0F172A", on_click=open_assistant_chat_modal),
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         padding=12,
                         border_radius=14,
-                        bgcolor="#0F172A",
+                        bgcolor=T["bg"],
                         border=border.all(1.5, GOLD),
                         on_click=open_assistant_chat_modal
                     ),
@@ -6815,8 +7297,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         ),
                         Button(
                             "📷 Kamera Fiş OCR",
-                            bgcolor="#334155",
-                            color="white",
+                            bgcolor=T["line"],
+                            color=T["text"],
                             expand=True,
                             on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())
                         ),
@@ -6841,7 +7323,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 content=ft.Column([
                     ft.Row([
                         ft.Icon(Icons.PSYCHOLOGY, color=PRIMARY, size=22),
-                        ft.Text("Koçun Tavsiyeleri & Analiz", size=15, weight=ft.FontWeight.BOLD, color="white"),
+                        ft.Text("Koçun Tavsiyeleri & Analiz", size=15, weight=ft.FontWeight.BOLD, color=T["text"]),
                     ]),
                     ft.Column(advice_widgets, spacing=8)
                 ], spacing=10),
@@ -6892,7 +7374,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 )
 
             row_header = ft.Row([
-                ft.Text(r["title"], size=14, weight=ft.FontWeight.W_600, color="white", expand=True),
+                ft.Text(r["title"], size=14, weight=ft.FontWeight.W_600, color=T["text"], expand=True),
                 ft.Row([
                     ft.Text(f"{sign}{format_tl(r['amount'])}", size=14, weight=ft.FontWeight.BOLD, color=amount_color),
                     ft.IconButton(
@@ -6920,7 +7402,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     padding=12,
                     border_radius=10,
                     bgcolor=CARD_BG,
-                    border=border.all(1, "#334155")
+                    border=border.all(1, T["line"])
                 )
             )
 
@@ -6936,14 +7418,16 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("İşlem & Taksit Geçmişi", size=18, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("İşlem & Taksit Geçmişi", size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
                     ft.Row([
                         ft.IconButton(
                             icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
-                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else T["text"],
                             tooltip="Gizlilik Modu (****)",
                             on_click=toggle_privacy_mode
                         ),
+                        theme_toggle_button(),
+                        feature_menu_button(),
                         ft.IconButton(
                             icon=Icons.ANALYTICS,
                             icon_color=ACCENT,
@@ -6966,7 +7450,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([
                     Button("📄 PDF Ekstre Yükle", bgcolor="#065F46", color="white", expand=True, on_click=open_statement_analyzer_dialog),
-                    Button("📷 Kamera Fiş OCR", bgcolor="#334155", color="white", expand=True, on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())),
+                    Button("📷 Kamera Fiş OCR", bgcolor=T["line"], color=T["text"], expand=True, on_click=lambda e: (refresh_account_dropdown(), show_popup(add_transaction_dialog), open_real_camera_and_scan())),
                 ], spacing=8),
                 Button("📈 Aylık Rapor (Grafik • Karşılaştırma • PDF/Excel)", bgcolor="#7C3AED", color="white", on_click=open_monthly_report_dialog),
                 ft.ListView(items, spacing=8, expand=True)
@@ -7014,19 +7498,19 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             elif 0 < diff <= 3:
                 day_badge = ft.Container(content=ft.Text(f"{diff} Gün Kaldı • Ayın {b_day}'i ({acc_label})", size=10, color="white"), bgcolor=WARNING, padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
             elif diff < 0:
-                day_badge = ft.Container(content=ft.Text(f"Ödendi (Ayın {b_day}'i • {acc_label})", size=10, color=TEXT_MUTED), bgcolor="#334155", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+                day_badge = ft.Container(content=ft.Text(f"Ödendi (Ayın {b_day}'i • {acc_label})", size=10, color=TEXT_MUTED), bgcolor=T["line"], padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
             else:
-                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Sonra • Ayın {b_day}'i ({acc_label})", size=10, color="#94A3B8"), bgcolor="#1E293B", padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
+                day_badge = ft.Container(content=ft.Text(f"{diff} Gün Sonra • Ayın {b_day}'i ({acc_label})", size=10, color=T["muted"]), bgcolor=T["card"], border=border.all(1, T["card_border"]), padding=pad.symmetric(horizontal=6, vertical=2), border_radius=6)
 
             sub_cards.append(
                 ft.Container(
                     content=ft.Row([
                         ft.Column([
-                            ft.Text(s["name"], size=15, weight=ft.FontWeight.BOLD, color="white"),
+                            ft.Text(s["name"], size=15, weight=ft.FontWeight.BOLD, color=T["text"]),
                             day_badge
                         ], spacing=6, expand=True),
                         ft.Row([
-                            ft.Text(format_tl(s["amount"]), size=15, weight=ft.FontWeight.BOLD, color="white"),
+                            ft.Text(format_tl(s["amount"]), size=15, weight=ft.FontWeight.BOLD, color=T["text"]),
                             ft.IconButton(
                                 icon=Icons.DELETE_OUTLINE,
                                 icon_color=TEXT_MUTED,
@@ -7039,21 +7523,23 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     padding=14,
                     border_radius=12,
                     bgcolor=CARD_BG,
-                    border=border.all(1, "#334155")
+                    border=border.all(1, T["line"])
                 )
             )
 
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Otomatik Abonelik Takibi", size=18, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("Otomatik Abonelik Takibi", size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
                     ft.Row([
                         ft.IconButton(
                             icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
-                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else T["text"],
                             tooltip="Gizlilik Modu (****)",
                             on_click=toggle_privacy_mode
                         ),
+                        theme_toggle_button(),
+                        feature_menu_button(),
                         ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
@@ -7086,8 +7572,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], spacing=6),
                     padding=14,
                     border_radius=12,
-                    bgcolor="#1E293B",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"])
                 ),
                 
                 ft.Text("Takip Edilen Servisler", size=14, weight=ft.FontWeight.W_600, color=TEXT_MUTED),
@@ -7124,14 +7610,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 ft.Container(
                     content=ft.Row([
                         ft.Column([
-                            ft.Text(r["title"], size=14, weight=ft.FontWeight.BOLD, color="white" if not is_done else TEXT_MUTED),
+                            ft.Text(r["title"], size=14, weight=ft.FontWeight.BOLD, color=T["text"] if not is_done else TEXT_MUTED),
                             ft.Text(f"Kişi: {r['person_name']} • {r['date']}", size=11, color=TEXT_MUTED)
                         ], spacing=4, expand=True),
                         ft.Row([
                             ft.Text(format_tl(r["amount"]), size=14, weight=ft.FontWeight.BOLD, color=ACCENT if not is_done else TEXT_MUTED),
                             ft.IconButton(
                                 icon=Icons.CHECK_CIRCLE if is_done else Icons.RADIO_BUTTON_UNCHECKED,
-                                icon_color=ACCENT if is_done else "#94A3B8",
+                                icon_color=ACCENT if is_done else T["muted"],
                                 tooltip="Tahsil Edildi" if is_done else "Tahsil Et",
                                 on_click=lambda e, rid=r["id"]: mark_collected(rid) if not is_done else None
                             ),
@@ -7146,8 +7632,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=12,
                     border_radius=10,
-                    bgcolor=CARD_BG if not is_done else "#162032",
-                    border=border.all(1, "#334155")
+                    bgcolor=CARD_BG if not is_done else T["card_alt"],
+                    border=border.all(1, T["line"])
                 )
             )
 
@@ -7163,14 +7649,16 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Ortak Harcama & Alacak Takibi", size=18, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("Ortak Harcama & Alacak Takibi", size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
                     ft.Row([
                         ft.IconButton(
                             icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
-                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else T["text"],
                             tooltip="Gizlilik Modu (****)",
                             on_click=toggle_privacy_mode
                         ),
+                        theme_toggle_button(),
+                        feature_menu_button(),
                         ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
@@ -7190,8 +7678,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=14,
                     border_radius=12,
-                    bgcolor="#1E293B",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"])
                 ),
                 
                 ft.Text("Bölüşülen Hesaplar", size=14, weight=ft.FontWeight.W_600, color=TEXT_MUTED),
@@ -7225,7 +7713,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         ft.Row([
                             ft.Row([
                                 ft.Icon(Icons.SAVINGS, color=ACCENT if is_completed else PRIMARY, size=24),
-                                ft.Text(g["title"], size=16, weight=ft.FontWeight.BOLD, color="white")
+                                ft.Text(g["title"], size=16, weight=ft.FontWeight.BOLD, color=T["text"])
                             ], spacing=8),
                             ft.Row([
                                 ft.Container(
@@ -7251,7 +7739,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                             ], spacing=0)
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         
-                        ft.ProgressBar(value=ratio, color=ACCENT if is_completed else PRIMARY, bgcolor="#334155"),
+                        ft.ProgressBar(value=ratio, color=ACCENT if is_completed else PRIMARY, bgcolor=T["line"]),
                         
                         ft.Row([
                             ft.Text(f"Biriken: {format_tl(g['current_amount'])}", size=12, color=TEXT_MUTED),
@@ -7261,15 +7749,15 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                         Button(
                             "Hedefe Para Ekle" if not is_completed else "🎉 Tamamlandı!",
                             icon=Icons.ADD if not is_completed else Icons.CHECK,
-                            bgcolor="#334155" if not is_completed else "#065F46",
-                            color="white",
+                            bgcolor=T["line"] if not is_completed else "#065F46",
+                            color=T["text"] if not is_completed else "white",
                             on_click=lambda e, gid=g["id"]: open_deposit(gid) if not is_completed else None
                         )
                     ], spacing=10),
                     padding=16,
                     border_radius=14,
                     bgcolor=CARD_BG,
-                    border=border.all(1, "#334155")
+                    border=border.all(1, T["line"])
                 )
             )
 
@@ -7298,14 +7786,14 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                     padding=pad.symmetric(horizontal=7, vertical=2),
                                     border_radius=6
                                 ),
-                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color="white"),
+                                ft.Text(inv["name"], size=13.5, weight=ft.FontWeight.BOLD, color=T["text"]),
                             ], spacing=6),
                         ], spacing=2, expand=True),
                         ft.Row([
                             ft.Text(format_asset_quantity(inv["quantity"], inv["unit"]), size=14, weight=ft.FontWeight.BOLD, color=c_col),
                             ft.IconButton(
                                 icon=Icons.EDIT,
-                                icon_color="#94A3B8",
+                                icon_color=T["muted"],
                                 icon_size=16,
                                 tooltip="Varlığı / Miktarı Düzenle",
                                 on_click=lambda e, item=dict(inv): open_investment_asset_dialog(edit_item=item)
@@ -7325,8 +7813,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=pad.symmetric(horizontal=10, vertical=6),
                     border_radius=10,
-                    bgcolor="#0F172A",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["bg"],
+                    border=border.all(1, T["line"])
                 )
             )
 
@@ -7347,14 +7835,16 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         return ft.Container(
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Yatırım Portföyü & Birikim", size=17.5, weight=ft.FontWeight.BOLD, color="white"),
+                    ft.Text("Yatırım Portföyü & Birikim", size=17.5, weight=ft.FontWeight.BOLD, color=T["text"]),
                     ft.Row([
                         ft.IconButton(
                             icon=Icons.VISIBILITY_OFF if PRIVACY_STATE.get("masked") else Icons.VISIBILITY,
-                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else "#E2E8F0",
+                            icon_color="#F59E0B" if PRIVACY_STATE.get("masked") else T["text"],
                             tooltip="Gizlilik Modu (****)",
                             on_click=toggle_privacy_mode
                         ),
+                        theme_toggle_button(),
+                        feature_menu_button(),
                         ft.IconButton(
                             icon=Icons.DELETE_SWEEP,
                             icon_color=DANGER,
@@ -7375,29 +7865,29 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     content=ft.Column([
                         ft.Row([
                             ft.Column([
-                                ft.Text("💼 Yatırım İçin Ayrılan Bütçe Havuzu", size=12, color="#38BDF8", weight=ft.FontWeight.BOLD),
+                                ft.Text("💼 Yatırım İçin Ayrılan Bütçe Havuzu", size=12, color=T["info"], weight=ft.FontWeight.BOLD),
                                 ft.Text("Ana hesaptan düşülerek yatırım için ayrılan nakit havuzu", size=10, color=TEXT_MUTED),
-                                ft.Text(format_tl(inv_pool_bal), size=18, weight=ft.FontWeight.BOLD, color="white"),
+                                ft.Text(format_tl(inv_pool_bal), size=18, weight=ft.FontWeight.BOLD, color=T["text"]),
                             ], spacing=1, expand=True),
                             ft.Column([
                                 Button("➕ Havuza Aktar", bgcolor="#0284C7", color="white", on_click=lambda e: open_investment_pool_dialog("to_pool")),
-                                Button("↩️ Nakde Çek", bgcolor="#334155", color="white", on_click=lambda e: open_investment_pool_dialog("to_cash")),
+                                Button("↩️ Nakde Çek", bgcolor=T["line"], color=T["text"], on_click=lambda e: open_investment_pool_dialog("to_cash")),
                             ], spacing=4),
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Divider(color="#334155", height=8),
+                        ft.Divider(color=T["line"], height=8),
                         ft.Row([
-                            ft.Text("📈 Yatırım Varlıklarım (Miktar / Adet)", size=13, weight=ft.FontWeight.BOLD, color="white"),
+                            ft.Text("📈 Yatırım Varlıklarım (Miktar / Adet)", size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
                             Button("➕ Varlık Ekle", bgcolor=ACCENT, color="white", on_click=lambda e: open_investment_asset_dialog()),
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         ft.Column(inv_rows_ui, spacing=6),
                     ], spacing=8),
                     padding=12,
                     border_radius=12,
-                    bgcolor="#1E293B",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"])
                 ),
 
-                ft.Text("Birikim Hedeflerim", size=14, weight=ft.FontWeight.BOLD, color="white"),
+                ft.Text("Birikim Hedeflerim", size=14, weight=ft.FontWeight.BOLD, color=T["text"]),
                 ft.ListView(goal_cards, spacing=10, expand=True)
             ], spacing=10, expand=True),
             padding=16,
@@ -7408,10 +7898,10 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     tab_chat_input = ft.TextField(
         hint_text="Türkçe komut yazın (Örn: Bugün markete 450 TL harcadım)...",
         border_radius=12,
-        bgcolor="#0F172A",
+        bgcolor=T["bg"],
         border_color=GOLD,
         focused_border_color=GOLD,
-        color="white",
+        color=T["text"],
         text_size=13.5,
         expand=True,
     )
@@ -7451,7 +7941,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 content=ft.Text(lbl, size=11, color=GOLD, weight=ft.FontWeight.W_600),
                 padding=pad.symmetric(horizontal=10, vertical=6),
                 border_radius=16,
-                bgcolor="#0F172A",
+                bgcolor=T["bg"],
                 border=border.all(1, GOLD),
                 on_click=lambda e, cmd_str=cmd_text: handle_send_assistant_command(cmd_str, from_modal=False),
                 tooltip=f"Komutu çalıştır: '{cmd_text}'"
@@ -7477,6 +7967,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                                 tooltip="Gizlilik Modu (****)",
                                 on_click=toggle_privacy_mode
                             ),
+                            theme_toggle_button(),
+                            feature_menu_button(),
                             ft.IconButton(
                                 icon=Icons.DELETE_SWEEP,
                                 icon_color=DANGER,
@@ -7487,7 +7979,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     padding=pad.symmetric(horizontal=12, vertical=10),
                     border_radius=12,
-                    bgcolor="#0F172A",
+                    bgcolor=T["bg"],
                     border=border.all(1.2, GOLD)
                 ),
 
@@ -7496,8 +7988,8 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     expand=True,
                     padding=10,
                     border_radius=14,
-                    bgcolor="#111827",
-                    border=border.all(1, "#334155")
+                    bgcolor=T["card"],
+                    border=border.all(1, T["line"])
                 ),
 
                 ft.Column([
@@ -7567,7 +8059,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
     # Alt Navigasyon Çubuğu (Bottom Navigation Bar)
     page.navigation_bar = ft.NavigationBar(
         selected_index=0,
-        bgcolor="#0F172A",
+        bgcolor=T["nav"],
         indicator_color=GOLD,
         on_change=on_navigation_change,
         destinations=[
@@ -7672,10 +8164,9 @@ window.onload = function() {
                         save_path = os.path.join(tmp_dir, fname)
                         with open(save_path, "wb") as wf:
                             wf.write(raw_bytes)
-                        if mode == "statement":
-                            process_statement_file_path(save_path)
-                        else:
-                            process_receipt_file_path(save_path)
+                        _tgt = _BRIDGE_TARGETS.get("statement" if mode == "statement" else "receipt")
+                        if _tgt:
+                            _tgt(save_path)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
                         self.end_headers()
@@ -7695,9 +8186,20 @@ window.onload = function() {
         except Exception:
             pass
 
-    import threading
-    threading.Thread(target=_start_camera_and_pdf_bridge, daemon=True).start()
+    _BRIDGE_TARGETS["receipt"] = process_receipt_file_path
+    _BRIDGE_TARGETS["statement"] = process_statement_file_path
+    if not _BRIDGE_TARGETS.get("started"):
+        _BRIDGE_TARGETS["started"] = True
+        import threading
+        threading.Thread(target=_start_camera_and_pdf_bridge, daemon=True).start()
 
+    _snapshot_form_defaults([v for v in list(locals().values()) if isinstance(v, ft.AlertDialog)])
+    # Tema değişince kullanıcı aynı sekmeye geri döner
+    try:
+        current_tab_index = int(_APP_RESTORE.pop("tab", 0) or 0)
+        page.navigation_bar.selected_index = current_tab_index
+    except Exception:
+        current_tab_index = 0
     render_current_view()
     page.add(main_content_area)
 

@@ -4,7 +4,8 @@ version = "1.0.0"
 description = "Akilli Mobil Butce ve Finans Kocu"
 requires-python = ">=3.9"
 dependencies = [
-    "flet==0.28.3",
+    "flet==1.0.4",
+    "flet-camera==1.0.4",
     "pypdf",
     "pillow",
     "cryptography"
