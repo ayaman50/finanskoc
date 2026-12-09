@@ -24,7 +24,7 @@ jobs:
       - name: Flet ve APK Araclarini Yukle
         run: |
           python -m pip install --upgrade pip
-          pip install "flet[all]==0.28.3" pillow pypdf cryptography
+          pip install "flet[all]==1.0.4" "flet-camera==1.0.4" pillow pypdf cryptography
 
       - name: Simge (icon.png) ve Proje Yapilandirmasini Hazirla
         run: |
@@ -54,7 +54,8 @@ jobs:
           description = "Akilli Mobil Butce ve Finans Kocu"
           requires-python = ">=3.9"
           dependencies = [
-              "flet==0.28.3",
+              "flet==1.0.4",
+              "flet-camera==1.0.4",
               "pypdf",
               "pillow",
               "cryptography"
@@ -83,11 +84,13 @@ jobs:
           "android.permission.READ_MEDIA_IMAGES" = true
           "android.permission.INTERNET" = true
           EOF
-          printf "flet==0.28.3\npypdf\npillow\ncryptography\n" > requirements.txt
+          printf "flet==1.0.4\nflet-camera==1.0.4\npypdf\npillow\ncryptography\n" > requirements.txt
 
       - name: Android APK Olustur
         run: |
-          flet build apk --no-rich-output -vv
+          rm -rf build .flet __pycache__ FinansKoc.apk
+          find . -name "__pycache__" -type d -prune -exec rm -rf {} +
+          flet build apk --no-rich-output -v
 
       - name: APK Dosyasini Indirilebilir Paket Yap
         uses: actions/upload-artifact@v4
@@ -99,6 +102,6 @@ jobs:
         run: |
           cp build/apk/*.apk FinansKoc.apk
           gh release delete son-surum --yes --cleanup-tag || true
-          gh release create son-surum FinansKoc.apk --title "FinansKoc - son surum (#${{ github.run_number }})" --notes "Fis tarama, PDF ekstre analizi ve aylik rapor (grafik, karsilastirma, PDF/Excel). Dal: ${{ github.ref_name }}" --target "${{ github.sha }}" --latest
+          gh release create son-surum FinansKoc.apk --title "FinansKoc - son surum (#${{ github.run_number }})" --notes "Uygulama ici kamera ile fis okuma, koyu/acik tema, Tum Ozellikler menusu, Iptal duzeltmesi, PDF ekstre, aylik rapor. Dal: ${{ github.ref_name }}" --target "${{ github.sha }}" --latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
