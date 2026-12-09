@@ -90,7 +90,7 @@ jobs:
         run: |
           rm -rf build .flet __pycache__ FinansKoc.apk
           find . -name "__pycache__" -type d -prune -exec rm -rf {} +
-          flet build apk --no-rich-output -v
+          flet build apk --yes --no-rich-output -v
 
       - name: APK Dosyasini Indirilebilir Paket Yap
         uses: actions/upload-artifact@v4
