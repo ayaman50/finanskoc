@@ -300,6 +300,20 @@ def init_db():
         created_at TEXT NOT NULL
     )
     """)
+
+    # 8. Kripto Cüzdan İzleme (yalnızca herkese açık adres; gizli anahtar ASLA saklanmaz)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS crypto_wallets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT NOT NULL,
+        address TEXT NOT NULL UNIQUE,
+        network TEXT NOT NULL,           -- btc / evm / sol / tron
+        holdings_json TEXT DEFAULT '[]',
+        total_try REAL DEFAULT 0.0,
+        updated_at TEXT DEFAULT '',
+        last_error TEXT DEFAULT ''
+    )
+    """)
     
     # Varsayılan başlangıç verileri (yalnızca ilk kurulumda yüklenir)
     cur.execute("SELECT value FROM app_settings WHERE key = 'is_seeded'")
@@ -487,6 +501,331 @@ def get_custom_investments():
     except Exception:
         pass
     return items
+
+# ==========================================
+# KRİPTO CÜZDAN İZLEME (SADECE OKUMA / WATCH-ONLY)
+# Kullanıcı yalnızca HERKESE AÇIK cüzdan adresini girer. Gizli anahtar / kurtarma kelimeleri
+# asla istenmez ve saklanmaz. Bakiyeler ücretsiz, anahtarsız herkese açık blokzincir
+# servislerinden, TL fiyatları CoinGecko'dan (yedek: Binance TRY pariteleri) okunur.
+# ==========================================
+import json as _cj
+import re as _cre
+import urllib.request as _cur
+import concurrent.futures as _cfut
+
+CRYPTO_UA = {"User-Agent": "FinansKoc/1.0", "Accept": "application/json", "Content-Type": "application/json"}
+
+# EVM ağları: (ad, RPC adresi, yerel coin sembolü, fiyat kimliği, [(token, kontrat, ondalık), ...])
+EVM_CHAINS = [
+    ("Ethereum", "https://ethereum-rpc.publicnode.com", "ETH", "ethereum", [
+        ("USDT", "0xdAC17F958D2ee523a2206206994597C13D831ec7", 6),
+        ("USDC", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", 6)]),
+    ("BNB Chain", "https://bsc-rpc.publicnode.com", "BNB", "binancecoin", [
+        ("USDT", "0x55d398326f99059fF775485246999027B3197955", 18),
+        ("USDC", "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", 18)]),
+    ("Polygon", "https://polygon-bor-rpc.publicnode.com", "POL", "polygon-ecosystem-token", [
+        ("USDT", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6),
+        ("USDC", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", 6)]),
+    ("Avalanche", "https://avalanche-c-chain-rpc.publicnode.com", "AVAX", "avalanche-2", [
+        ("USDT", "0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7", 6),
+        ("USDC", "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", 6)]),
+    ("Arbitrum", "https://arbitrum-one-rpc.publicnode.com", "ETH", "ethereum", [
+        ("USDT", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", 6),
+        ("USDC", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", 6)]),
+    ("Base", "https://base-rpc.publicnode.com", "ETH", "ethereum", [
+        ("USDC", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 6)]),
+]
+SOLANA_RPCS = ["https://solana-rpc.publicnode.com", "https://api.mainnet-beta.solana.com"]
+SOLANA_TOKENS = [("USDT", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"),
+                 ("USDC", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")]
+TRON_USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+TOKEN_PRICE_IDS = {"USDT": "tether", "USDC": "usd-coin"}
+BINANCE_TRY_SYMBOLS = {"bitcoin": "BTCTRY", "ethereum": "ETHTRY", "binancecoin": "BNBTRY", "solana": "SOLTRY",
+                       "tron": "TRXTRY", "avalanche-2": "AVAXTRY", "tether": "USDTTRY", "usd-coin": "USDTTRY",
+                       "polygon-ecosystem-token": "POLTRY"}
+CRYPTO_NETWORK_LABELS = {"btc": "Bitcoin", "evm": "EVM (Ethereum, BNB, Polygon, Avalanche, Arbitrum, Base)",
+                         "sol": "Solana", "tron": "Tron"}
+
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def detect_crypto_network(address: str):
+    """Adresin biçiminden ağı tahmin eder. Tanınmazsa None döner."""
+    a = (address or "").strip()
+    if not a:
+        return None
+    if _cre.fullmatch(r"0x[0-9a-fA-F]{40}", a):
+        return "evm"
+    if _cre.fullmatch(r"bc1[02-9ac-hj-np-z]{11,87}", a.lower()) and a == a.lower() or _cre.fullmatch(r"BC1[02-9AC-HJ-NP-Z]{11,87}", a):
+        return "btc"
+    if _cre.fullmatch(r"[13][1-9A-HJ-NP-Za-km-z]{25,34}", a):
+        return "btc"
+    if _cre.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", a):
+        return "tron"
+    if 32 <= len(a) <= 44 and all(ch in _B58 for ch in a):
+        return "sol"
+    return None
+
+
+def looks_like_secret(text: str) -> bool:
+    """Kullanıcı yanlışlıkla kurtarma kelimeleri veya gizli anahtar yapıştırırsa yakalar (asla kaydedilmez)."""
+    t = (text or "").strip()
+    words = [w for w in _cre.split(r"\s+", t) if w]
+    if len(words) in (12, 15, 18, 21, 24) and all(w.isalpha() and w.islower() for w in words):
+        return True
+    if _cre.fullmatch(r"(0x)?[0-9a-fA-F]{64}", t):
+        return True
+    if _cre.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{80,90}", t):  # Solana gizli anahtar (base58, 64 bayt)
+        return True
+    if _cre.fullmatch(r"[5KL][1-9A-HJ-NP-Za-km-z]{50,51}", t):  # Bitcoin WIF
+        return True
+    if t.startswith(("xprv", "yprv", "zprv", "tprv")):
+        return True
+    return False
+
+
+def _http_json(url, payload=None, timeout=15):
+    data = None if payload is None else _cj.dumps(payload).encode("utf-8")
+    req = _cur.Request(url, data=data, headers=CRYPTO_UA, method="POST" if data is not None else "GET")
+    with _cur.urlopen(req, timeout=timeout) as resp:
+        return _cj.loads(resp.read().decode("utf-8"))
+
+
+def _evm_chain_holdings(chain, address):
+    name, rpc, sym, pid, tokens = chain
+    addr_hex = address.lower().replace("0x", "").rjust(64, "0")
+    batch = [{"jsonrpc": "2.0", "id": 0, "method": "eth_getBalance", "params": [address, "latest"]}]
+    for i, (_tsym, contract, _dec) in enumerate(tokens, start=1):
+        batch.append({"jsonrpc": "2.0", "id": i, "method": "eth_call",
+                      "params": [{"to": contract, "data": "0x70a08231" + addr_hex}, "latest"]})
+    res = _http_json(rpc, batch)
+    if isinstance(res, dict):
+        res = [res]
+    by_id = {r.get("id"): r for r in res if isinstance(r, dict)}
+    if 0 not in by_id or "result" not in by_id[0]:
+        raise RuntimeError(f"{name}: yanıt alınamadı")
+    out = []
+    native = int(by_id[0]["result"] or "0x0", 16) / 1e18
+    if native > 0:
+        out.append({"symbol": sym, "chain": name, "amount": native, "price_id": pid})
+    for i, (tsym, _contract, dec) in enumerate(tokens, start=1):
+        r = by_id.get(i) or {}
+        raw = r.get("result") or "0x0"
+        try:
+            val = int(raw, 16) / (10 ** dec) if raw not in ("0x", "") else 0.0
+        except ValueError:
+            val = 0.0
+        if val > 0:
+            out.append({"symbol": tsym, "chain": name, "amount": val, "price_id": TOKEN_PRICE_IDS[tsym]})
+    return out
+
+
+def _btc_holdings(address):
+    last_err = None
+    for base in ("https://mempool.space/api/address/", "https://blockstream.info/api/address/"):
+        try:
+            d = _http_json(base + address)
+            cs, ms = d.get("chain_stats", {}), d.get("mempool_stats", {})
+            sats = (cs.get("funded_txo_sum", 0) - cs.get("spent_txo_sum", 0)
+                    + ms.get("funded_txo_sum", 0) - ms.get("spent_txo_sum", 0))
+            return [{"symbol": "BTC", "chain": "Bitcoin", "amount": max(0, sats) / 1e8, "price_id": "bitcoin"}]
+        except Exception as ex:
+            last_err = ex
+    raise RuntimeError(f"Bitcoin: {last_err}")
+
+
+def _sol_holdings(address):
+    last_err = None
+    for rpc in SOLANA_RPCS:
+        try:
+            out = []
+            r = _http_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [address]})
+            if "error" in r:
+                raise RuntimeError(r["error"].get("message", "hata"))
+            lam = (r.get("result") or {}).get("value", 0) or 0
+            out.append({"symbol": "SOL", "chain": "Solana", "amount": lam / 1e9, "price_id": "solana"})
+            for tsym, mint in SOLANA_TOKENS:
+                try:
+                    t = _http_json(rpc, {"jsonrpc": "2.0", "id": 1, "method": "getTokenAccountsByOwner",
+                                         "params": [address, {"mint": mint}, {"encoding": "jsonParsed"}]})
+                    total = 0.0
+                    for acc in (t.get("result") or {}).get("value", []):
+                        info = acc["account"]["data"]["parsed"]["info"]["tokenAmount"]
+                        total += float(info.get("uiAmount") or 0)
+                    if total > 0:
+                        out.append({"symbol": tsym, "chain": "Solana", "amount": total, "price_id": TOKEN_PRICE_IDS[tsym]})
+                except Exception:
+                    pass
+            return [h for h in out if h["amount"] > 0] or out[:1]
+        except Exception as ex:
+            last_err = ex
+    raise RuntimeError(f"Solana: {last_err}")
+
+
+def _tron_holdings(address):
+    d = _http_json(f"https://api.trongrid.io/v1/accounts/{address}")
+    rows = d.get("data") or []
+    out = []
+    if not rows:
+        return [{"symbol": "TRX", "chain": "Tron", "amount": 0.0, "price_id": "tron"}]
+    acc = rows[0]
+    out.append({"symbol": "TRX", "chain": "Tron", "amount": (acc.get("balance") or 0) / 1e6, "price_id": "tron"})
+    for item in acc.get("trc20") or []:
+        if TRON_USDT in item:
+            try:
+                val = int(item[TRON_USDT]) / 1e6
+            except Exception:
+                val = 0.0
+            if val > 0:
+                out.append({"symbol": "USDT", "chain": "Tron", "amount": val, "price_id": "tether"})
+    return out
+
+
+def fetch_crypto_prices_try(price_ids):
+    """Fiyat kimlikleri için TL fiyatlarını döndürür. Önce CoinGecko, eksikler için Binance TRY pariteleri."""
+    ids = sorted({p for p in price_ids if p})
+    prices = {}
+    if not ids:
+        return prices
+    try:
+        d = _http_json("https://api.coingecko.com/api/v3/simple/price?ids=" + ",".join(ids) + "&vs_currencies=try")
+        for k, v in (d or {}).items():
+            if isinstance(v, dict) and v.get("try"):
+                prices[k] = float(v["try"])
+    except Exception:
+        pass
+    missing = [p for p in ids if p not in prices and p in BINANCE_TRY_SYMBOLS]
+    if missing:
+        syms = sorted({BINANCE_TRY_SYMBOLS[p] for p in missing})
+        for s in syms:
+            try:
+                d = _http_json(f"https://api.binance.com/api/v3/ticker/price?symbol={s}")
+                for p in missing:
+                    if BINANCE_TRY_SYMBOLS[p] == s:
+                        prices[p] = float(d["price"])
+            except Exception:
+                pass
+    return prices
+
+
+def fetch_wallet_holdings(address: str, network: str):
+    """(varlıklar, uyarılar) döndürür. EVM adresinde 6 ağ aynı anda taranır."""
+    address = (address or "").strip()
+    warnings = []
+    if network == "btc":
+        return _btc_holdings(address), warnings
+    if network == "sol":
+        return _sol_holdings(address), warnings
+    if network == "tron":
+        return _tron_holdings(address), warnings
+    if network == "evm":
+        holdings = []
+        with _cfut.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = {ex.submit(_evm_chain_holdings, ch, address): ch[0] for ch in EVM_CHAINS}
+            for f in _cfut.as_completed(futs):
+                try:
+                    holdings.extend(f.result())
+                except Exception:
+                    warnings.append(futs[f])
+        if len(warnings) == len(EVM_CHAINS):
+            raise RuntimeError("Hiçbir EVM ağına ulaşılamadı")
+        order = {c[0]: i for i, c in enumerate(EVM_CHAINS)}
+        holdings.sort(key=lambda h: (order.get(h["chain"], 99), h["symbol"] not in ("ETH", "BNB", "POL", "AVAX")))
+        if not holdings:
+            holdings = [{"symbol": "ETH", "chain": "Ethereum", "amount": 0.0, "price_id": "ethereum"}]
+        return holdings, warnings
+    raise ValueError("Desteklenmeyen ağ")
+
+
+def refresh_wallet_values(address: str, network: str):
+    """Bakiye + TL fiyatı çeker; {'holdings', 'total_try', 'warnings', 'missing_prices'} döndürür."""
+    holdings, warnings = fetch_wallet_holdings(address, network)
+    prices = fetch_crypto_prices_try([h["price_id"] for h in holdings])
+    total = 0.0
+    missing = []
+    for h in holdings:
+        p = prices.get(h["price_id"])
+        h["price_try"] = p
+        h["value_try"] = (h["amount"] * p) if p is not None else None
+        if p is None and h["amount"] > 0:
+            missing.append(h["symbol"])
+        total += h["value_try"] or 0.0
+    return {"holdings": holdings, "total_try": total, "warnings": warnings, "missing_prices": missing}
+
+
+def get_crypto_wallets():
+    items = []
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM crypto_wallets ORDER BY id")
+        for r in cur.fetchall():
+            d = dict(r)
+            try:
+                d["holdings"] = _cj.loads(d.get("holdings_json") or "[]")
+            except Exception:
+                d["holdings"] = []
+            items.append(d)
+        conn.close()
+    except Exception:
+        pass
+    return items
+
+
+def save_crypto_wallet(label, address, network):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM crypto_wallets WHERE address = ?", (address,))
+    if cur.fetchone():
+        conn.close()
+        return None
+    cur.execute("INSERT INTO crypto_wallets (label, address, network) VALUES (?, ?, ?)", (label, address, network))
+    wid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return wid
+
+
+def store_crypto_wallet_result(wid, result=None, error=None):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    now = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+    if result is not None:
+        cur.execute("UPDATE crypto_wallets SET holdings_json = ?, total_try = ?, updated_at = ?, last_error = ? WHERE id = ?",
+                    (_cj.dumps(result["holdings"]), float(result["total_try"]), now, "", wid))
+    else:
+        cur.execute("UPDATE crypto_wallets SET last_error = ? WHERE id = ?", (str(error or "")[:200], wid))
+    conn.commit()
+    conn.close()
+
+
+def delete_crypto_wallet(wid):
+    conn = sqlite3.connect(DB_NAME)
+    conn.execute("DELETE FROM crypto_wallets WHERE id = ?", (wid,))
+    conn.commit()
+    conn.close()
+
+
+def format_crypto_amount(val, symbol, force_show=False):
+    if PRIVACY_STATE.get("masked") and not force_show:
+        return f"**** {symbol}"
+    v = float(val or 0)
+    if v == 0:
+        s = "0"
+    elif v >= 1000:
+        s = f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    elif v >= 1:
+        s = f"{v:.4f}".rstrip("0").rstrip(".").replace(".", ",")
+    else:
+        s = f"{v:.8f}".rstrip("0").rstrip(".").replace(".", ",")
+    return f"{s} {symbol}"
+
+
+def short_address(a):
+    a = a or ""
+    return a if len(a) <= 14 else f"{a[:6]}…{a[-4:]}"
+
 
 def get_precious_metals():
     """Eski çağrılarla geriye dönük uyumluluk için korunur."""
@@ -5526,6 +5865,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             _menu_item(Icons.CALENDAR_MONTH, T["info"], "Otomatik Abonelikler", "Aylık otomatik ödemeler • Abonelik", lambda: go_to_tab(2)),
             _menu_item(Icons.HANDSHAKE, T["indigo"], "Ortak Harcama / Bölüşüm", "Arkadaşlarla hesap bölüşme • Bölüşüm", lambda: go_to_tab(3)),
             _menu_item(Icons.SAVINGS, GOLD, "Yatırım Havuzu & Varlıklar", "Nakit ↔ havuz, altın, döviz, hisse, özel varlık • Birikim", lambda: go_to_tab(4)),
+            _menu_item(Icons.CURRENCY_BITCOIN, "#F7931A", "Kripto Cüzdan Bağla / İzle", "Adresini gir, bakiye ve TL karşılığı gelsin • Birikim", lambda: (go_to_tab(4), open_add_crypto_dialog())),
             _menu_section("TARAMA & RAPOR"),
             _menu_item(Icons.CAMERA_ALT, ACCENT, "Fiş Okuma (Kamera / Galeri)", "Fişi çek veya seç, tutar otomatik dolsun", open_receipt_scan_from_menu),
             _menu_item(Icons.PICTURE_AS_PDF, DANGER, "PDF Ekstre / Hesap Dökümü", "Banka ekstresini toplu işle", open_statement_analyzer_dialog),
@@ -5698,6 +6038,31 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                 if "rapor" in low:
                     _bot_pending["action"] = ("report", None)
                     return "📊 Aylık rapor açılıyor."
+
+            # ----------------------------------------------------
+            # INTENT 0B: KRİPTO CÜZDAN (izleme) — rakam içeren "0,5 BTC ekle" gibi komutlar portföy varlığına gider
+            # ----------------------------------------------------
+            if any(k in low for k in ["kripto", "bitcoin", "btc", "ethereum", "usdt", "coin", "cüzdan adres"]) and not re.search(r"\d", low):
+                if any(k in low for k in ["bağla", "ekle", "adres"]):
+                    _bot_pending["action"] = ("crypto_add", None)
+                    return "🔗 **Kripto Cüzdan Bağla** penceresi açılıyor. Sadece herkese açık adresini gir; gizli anahtar veya kurtarma kelimeleri asla gerekmez."
+                wallets = get_crypto_wallets()
+                if not wallets:
+                    _bot_pending["action"] = ("tab", 4)
+                    return "🪙 Henüz bağlı bir kripto cüzdanın yok. **Birikim** ekranında '🔗 Cüzdan Bağla' ile herkese açık adresini ekleyebilirsin."
+                if any(k in low for k in ["güncelle", "yenile", "tazele"]):
+                    _bot_pending["action"] = ("crypto_refresh", None)
+                    return f"🔄 {len(wallets)} kripto cüzdanın güncelleniyor..."
+                total = sum(float(w.get("total_try") or 0) for w in wallets)
+                lines = [f"🪙 **Kripto Cüzdanların** (toplam **{format_tl(total)}**):"]
+                for w in wallets:
+                    hs = [h for h in (w.get("holdings") or []) if (h.get("amount") or 0) > 0]
+                    parts = ", ".join(format_crypto_amount(h["amount"], h["symbol"]) for h in hs[:4]) or "bakiye yok"
+                    lines.append(f"• {w['label']}: {format_tl(w.get('total_try') or 0)} ({parts})")
+                last = [w.get("updated_at") for w in wallets if w.get("updated_at")]
+                if last:
+                    lines.append(f"_Son güncelleme: {last[-1]} • 'kripto güncelle' yazarak yenileyebilirsin._")
+                return "\n".join(lines)
 
             # ----------------------------------------------------
             # INTENT 1: GİZLİLİK MODU (AÇ / KAPAT / MASKELE)
@@ -6615,6 +6980,11 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             open_statement_analyzer_dialog()
         elif kind == "report":
             open_monthly_report_dialog()
+        elif kind == "crypto_add":
+            go_to_tab(4)
+            open_add_crypto_dialog()
+        elif kind == "crypto_refresh":
+            refresh_crypto_wallets()
 
     def on_modal_chat_submit(e=None):
         txt = (modal_chat_input.value or "").strip()
@@ -7690,6 +8060,286 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
         )
 
     # SEKME 4: BİRİKİM HEDEFLERİ
+    # ==========================================
+    # KRİPTO CÜZDAN İZLEME ARAYÜZÜ (sadece okuma: adres girilir, para gönderilemez)
+    # ==========================================
+    _crypto_state = {"refreshing": False, "auto_done": False, "detail_id": None}
+    CRYPTO_NET_SHORT = {"btc": "Bitcoin", "evm": "EVM • 6 ağ", "sol": "Solana", "tron": "Tron"}
+    CRYPTO_NET_ICON = {"btc": (Icons.CURRENCY_BITCOIN, "#F7931A"), "evm": (Icons.TOKEN, "#627EEA"),
+                       "sol": (Icons.BLUR_ON, "#9945FF"), "tron": (Icons.CHANGE_HISTORY, "#EF0027")}
+
+    crypto_detect_text = ft.Text("Desteklenen: Bitcoin, Ethereum/BNB/Polygon/Avalanche/Arbitrum/Base (0x…), Solana, Tron",
+                                 size=10.5, color=TEXT_MUTED)
+    crypto_label_field = ft.TextField(label="Cüzdan Adı (isteğe bağlı)", hint_text="Örn: MetaMask, Trust Wallet, Ledger",
+                                      border_radius=10, text_size=13, color=T["text"])
+
+    def _on_crypto_addr_change(e=None):
+        addr = (crypto_addr_field.value or "").strip()
+        crypto_addr_field.error_text = None
+        if not addr:
+            crypto_detect_text.value = "Desteklenen: Bitcoin, Ethereum/BNB/Polygon/Avalanche/Arbitrum/Base (0x…), Solana, Tron"
+            crypto_detect_text.color = TEXT_MUTED
+        elif looks_like_secret(addr):
+            crypto_detect_text.value = "⛔ Bu bir GİZLİ ANAHTAR / KURTARMA İFADESİ gibi görünüyor. Bunu hiçbir uygulamaya girme!"
+            crypto_detect_text.color = DANGER
+        else:
+            net = detect_crypto_network(addr)
+            if net:
+                crypto_detect_text.value = f"✅ Algılanan ağ: {CRYPTO_NETWORK_LABELS[net]}"
+                crypto_detect_text.color = ACCENT
+            else:
+                crypto_detect_text.value = "⚠️ Adres biçimi tanınmadı. Cüzdan uygulamandaki 'Al / Receive' adresini kopyala."
+                crypto_detect_text.color = WARNING
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    crypto_addr_field = ft.TextField(label="Herkese Açık Cüzdan Adresi", hint_text="0x…, bc1…, T…, veya Solana adresi",
+                                     border_radius=10, text_size=12.5, color=T["text"], on_change=_on_crypto_addr_change)
+
+    def refresh_crypto_wallets(ids=None, silent=False):
+        if _crypto_state["refreshing"]:
+            return
+        wallets = [w for w in get_crypto_wallets() if not ids or w["id"] in ids]
+        if not wallets:
+            return
+        _crypto_state["refreshing"] = True
+        if not silent:
+            try:
+                render_current_view()
+                page.update()
+            except Exception:
+                pass
+
+        def work():
+            ok, fail = 0, 0
+            for w in wallets:
+                try:
+                    res = refresh_wallet_values(w["address"], w["network"])
+                    store_crypto_wallet_result(w["id"], result=res)
+                    ok += 1
+                except Exception as ex:
+                    store_crypto_wallet_result(w["id"], error=ex)
+                    fail += 1
+            _crypto_state["refreshing"] = False
+            try:
+                render_current_view()
+                if _crypto_state.get("detail_id") and getattr(crypto_detail_dialog, "open", False):
+                    _fill_crypto_detail(_crypto_state["detail_id"])
+                if not silent:
+                    if fail and not ok:
+                        notify("📡 Kripto bakiyeleri alınamadı. İnternet bağlantını kontrol et; son kayıtlı değerler gösteriliyor.", WARNING)
+                    else:
+                        notify(f"🪙 {ok} kripto cüzdan güncellendi." + (f" ({fail} tanesi alınamadı)" if fail else ""))
+                page.update()
+            except Exception:
+                pass
+
+        _run_bg(work)
+
+    def save_crypto_wallet_click(e=None):
+        addr = (crypto_addr_field.value or "").strip()
+        if looks_like_secret(addr):
+            crypto_addr_field.value = ""
+            crypto_addr_field.error_text = "Gizli anahtar / kurtarma ifadesi kaydedilmez. Sadece herkese açık adresi gir."
+            page.update()
+            return
+        net = detect_crypto_network(addr)
+        if not net:
+            crypto_addr_field.error_text = "Geçerli bir Bitcoin, 0x (EVM), Solana veya Tron adresi gir."
+            page.update()
+            return
+        label = (crypto_label_field.value or "").strip() or f"{CRYPTO_NET_SHORT[net].split(' •')[0]} Cüzdanım"
+        try:
+            wid = save_crypto_wallet(label, addr, net)
+        except Exception as ex:
+            crypto_addr_field.error_text = f"Kaydedilemedi: {ex}"
+            page.update()
+            return
+        if wid is None:
+            crypto_addr_field.error_text = "Bu adres zaten ekli."
+            page.update()
+            return
+        close_popup(add_crypto_dialog)
+        notify(f"🔗 '{label}' bağlandı. Bakiye çekiliyor...")
+        refresh_crypto_wallets([wid])
+
+    add_crypto_dialog = ft.AlertDialog(
+        title=ft.Row([ft.Icon(Icons.LINK, color=ACCENT, size=20),
+                      ft.Text("Kripto Cüzdan Bağla", size=15, weight=ft.FontWeight.BOLD, color=T["text"])], spacing=8),
+        content=ft.Container(width=350, content=ft.Column([
+            ft.Container(
+                content=ft.Row([
+                    ft.Icon(Icons.SHIELD, color=ACCENT, size=18),
+                    ft.Text("Sadece izleme: yalnızca HERKESE AÇIK adresini gir. FinansKoç bakiyeni görür ama para "
+                            "gönderemez. 12/24 kelimelik kurtarma ifadeni veya gizli anahtarını ASLA isteme/girme.",
+                            size=10.5, color=T["text2"], expand=True),
+                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START),
+                padding=8, border_radius=10, bgcolor=T["bg"], border=border.all(1, T["line"]),
+            ),
+            crypto_label_field,
+            crypto_addr_field,
+            crypto_detect_text,
+            ft.Text("İpucu: Cüzdan uygulamanda 'Al / Receive' bölümündeki adresi kopyalayıp yapıştır. "
+                    "0x… adresi tek seferde Ethereum, BNB Chain, Polygon, Avalanche, Arbitrum ve Base ağlarında taranır "
+                    "(yerel coin + USDT/USDC).", size=10, color=TEXT_MUTED),
+        ], spacing=8, tight=True, scroll=ft.ScrollMode.AUTO)),
+        actions=[
+            TextButton("İptal", on_click=lambda e: close_popup(add_crypto_dialog)),
+            Button("Bağla", bgcolor=ACCENT, color="white", on_click=save_crypto_wallet_click),
+        ],
+    )
+
+    def open_add_crypto_dialog(e=None):
+        crypto_label_field.value = ""
+        crypto_addr_field.value = ""
+        crypto_addr_field.error_text = None
+        _on_crypto_addr_change()
+        show_popup(add_crypto_dialog)
+
+    crypto_detail_title = ft.Text("", size=15, weight=ft.FontWeight.BOLD, color=T["text"])
+    crypto_detail_body = ft.Column([], spacing=6, tight=True, scroll=ft.ScrollMode.AUTO)
+
+    def _fill_crypto_detail(wid):
+        w = next((x for x in get_crypto_wallets() if x["id"] == wid), None)
+        if not w:
+            return
+        icon, col = CRYPTO_NET_ICON.get(w["network"], (Icons.TOKEN, ACCENT))
+        crypto_detail_title.value = w["label"]
+        rows = [
+            ft.Row([ft.Icon(icon, color=col, size=16),
+                    ft.Text(CRYPTO_NETWORK_LABELS.get(w["network"], w["network"]), size=11, color=TEXT_MUTED, expand=True)], spacing=6),
+            ft.Text(w["address"], size=10.5, color=T["text2"], selectable=True),
+            ft.Divider(color=T["line"], height=6),
+        ]
+        hs = [h for h in (w.get("holdings") or []) if (h.get("amount") or 0) > 0]
+        if not hs:
+            rows.append(ft.Text("Bu adreste şu an bakiye görünmüyor." if w.get("updated_at") else "Henüz güncellenmedi.",
+                                size=12, color=TEXT_MUTED))
+        for h in hs:
+            val = h.get("value_try")
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Column([
+                        ft.Text(format_crypto_amount(h["amount"], h["symbol"]), size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
+                        ft.Text(h.get("chain", ""), size=10, color=TEXT_MUTED),
+                    ], spacing=0, expand=True),
+                    ft.Text(format_tl(val) if val is not None else "fiyat yok", size=12.5, color=ACCENT, weight=ft.FontWeight.BOLD),
+                ]),
+                padding=pad.symmetric(horizontal=10, vertical=6), border_radius=10, bgcolor=T["bg"],
+            ))
+        rows.append(ft.Divider(color=T["line"], height=6))
+        rows.append(ft.Row([ft.Text("Toplam", size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
+                            ft.Text(format_tl(w.get("total_try") or 0), size=15, weight=ft.FontWeight.BOLD, color=ACCENT)],
+                           alignment=ft.MainAxisAlignment.SPACE_BETWEEN))
+        info = f"Son güncelleme: {w['updated_at']}" if w.get("updated_at") else "Son güncelleme: —"
+        if _crypto_state["refreshing"]:
+            info = "🔄 Güncelleniyor..."
+        rows.append(ft.Text(info, size=10.5, color=TEXT_MUTED))
+        if w.get("last_error"):
+            rows.append(ft.Text("⚠️ Son denemede bakiye alınamadı (internet / servis). Gösterilen değer son başarılı güncellemeye ait.",
+                                size=10.5, color=WARNING))
+        crypto_detail_body.controls = rows
+        try:
+            page.update()
+        except Exception:
+            pass
+
+    def _delete_current_crypto():
+        wid = _crypto_state.get("detail_id")
+        if wid:
+            delete_crypto_wallet(wid)
+            _crypto_state["detail_id"] = None
+            notify("🗑️ Kripto cüzdan bağlantısı kaldırıldı (cüzdanın ve paran etkilenmez).")
+
+    def _ask_delete_crypto(e=None):
+        close_popup(crypto_detail_dialog, reset=False)
+        confirm_action("Cüzdan Bağlantısını Kaldır",
+                       "Bu adres FinansKoç'tan kaldırılacak. Cüzdanındaki kripto paralar etkilenmez. Devam edilsin mi?",
+                       _delete_current_crypto)
+
+    crypto_detail_dialog = ft.AlertDialog(
+        title=ft.Row([ft.Icon(Icons.ACCOUNT_BALANCE_WALLET, color=ACCENT, size=20), crypto_detail_title], spacing=8),
+        content=ft.Container(width=350, height=380, content=crypto_detail_body),
+        actions=[
+            TextButton("Kaldır", on_click=_ask_delete_crypto),
+            TextButton("🔄 Güncelle", on_click=lambda e: refresh_crypto_wallets([_crypto_state["detail_id"]])),
+            TextButton("Kapat", on_click=lambda e: close_popup(crypto_detail_dialog, reset=False)),
+        ],
+    )
+
+    def open_crypto_detail(wid):
+        _crypto_state["detail_id"] = wid
+        _fill_crypto_detail(wid)
+        show_popup(crypto_detail_dialog)
+
+    def _crypto_needs_auto_refresh(wallets) -> bool:
+        if _crypto_state["auto_done"] or not wallets:
+            return False
+        for w in wallets:
+            try:
+                t = datetime.datetime.strptime(w.get("updated_at") or "", "%d.%m.%Y %H:%M")
+                if (datetime.datetime.now() - t).total_seconds() > 900:
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def build_crypto_card():
+        wallets = get_crypto_wallets()
+        total = sum(float(w.get("total_try") or 0) for w in wallets)
+        if _crypto_needs_auto_refresh(wallets):
+            _crypto_state["auto_done"] = True
+            refresh_crypto_wallets(silent=True)
+        rows = []
+        for w in wallets:
+            icon, col = CRYPTO_NET_ICON.get(w["network"], (Icons.TOKEN, ACCENT))
+            if _crypto_state["refreshing"]:
+                right = ft.ProgressRing(width=14, height=14, stroke_width=2, color=ACCENT)
+            elif not w.get("updated_at"):
+                right = ft.Text("bekliyor", size=11, color=TEXT_MUTED)
+            else:
+                right = ft.Text(format_tl(w.get("total_try") or 0), size=13.5, weight=ft.FontWeight.BOLD,
+                                color=WARNING if w.get("last_error") else ACCENT)
+            rows.append(ft.Container(
+                content=ft.Row([
+                    ft.Icon(icon, color=col, size=20),
+                    ft.Column([
+                        ft.Text(w["label"], size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
+                        ft.Text(f"{short_address(w['address'])} • {CRYPTO_NET_SHORT.get(w['network'], '')}", size=10, color=TEXT_MUTED),
+                    ], spacing=0, expand=True),
+                    right,
+                    ft.Icon(Icons.CHEVRON_RIGHT, color=TEXT_MUTED, size=16),
+                ], spacing=8),
+                padding=pad.symmetric(horizontal=10, vertical=7), border_radius=10, bgcolor=T["bg"],
+                on_click=lambda e, wid=w["id"]: open_crypto_detail(wid),
+            ))
+        if not wallets:
+            rows.append(ft.Text("Kripto cüzdanın varsa herkese açık adresini ekle; bakiye ve TL karşılığı otomatik gelsin. "
+                                "Gizli anahtar gerekmez.", size=11, color=TEXT_MUTED))
+        last = [w.get("updated_at") for w in wallets if w.get("updated_at")]
+        sub = ("🔄 Güncelleniyor..." if _crypto_state["refreshing"]
+               else (f"{len(wallets)} cüzdan • son güncelleme {last[-1]}" if last else "Sadece izleme • internet gerekir"))
+        return ft.Container(
+            content=ft.Column([
+                ft.Row([
+                    ft.Column([
+                        ft.Text("🪙 Kripto Cüzdanlarım", size=13, weight=ft.FontWeight.BOLD, color=T["text"]),
+                        ft.Text(sub, size=10, color=TEXT_MUTED),
+                    ], spacing=0, expand=True),
+                    ft.Text(format_tl(total), size=16, weight=ft.FontWeight.BOLD, color=ACCENT) if wallets else ft.Container(),
+                ]),
+                ft.Column(rows, spacing=6),
+                ft.Row([
+                    Button("🔗 Cüzdan Bağla", bgcolor=ACCENT, color="white", on_click=open_add_crypto_dialog),
+                    Button("🔄 Güncelle", bgcolor=T["line"], color=T["text"],
+                           on_click=lambda e: refresh_crypto_wallets()) if wallets else ft.Container(),
+                ], spacing=8),
+            ], spacing=8),
+            padding=12, border_radius=12, bgcolor=T["card"], border=border.all(1, T["line"]),
+        )
+
     def view_savings():
         conn = get_db()
         cur = conn.cursor()
@@ -7887,9 +8537,11 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
                     border=border.all(1, T["line"])
                 ),
 
+                build_crypto_card(),
+
                 ft.Text("Birikim Hedeflerim", size=14, weight=ft.FontWeight.BOLD, color=T["text"]),
-                ft.ListView(goal_cards, spacing=10, expand=True)
-            ], spacing=10, expand=True),
+                ft.Column(goal_cards, spacing=10),
+            ], spacing=10, expand=True, scroll=ft.ScrollMode.AUTO),
             padding=16,
             expand=True
         )
@@ -7930,6 +8582,7 @@ if ([IO.Path]::GetExtension($InputPath).ToLower() -eq ".pdf") {
             ("💼 3.000₺ Yatırıma", "Ana hesaptan yatırıma 3.000 TL aktar"),
             ("🪙 5 Gr Altın", "Portföyüme 5 gram altın ekle"),
             ("📈 2 THYAO Hisse", "2 adet THYAO hissesi ekle"),
+            ("🪙 Kripto Cüzdanım?", "Kripto cüzdanım ne kadar?"),
             ("🛡️ Günlük Limitim?", "Bugün ne kadar harcayabilirim?"),
             ("💵 Nakit Bakiyem?", "Nakit bakiyem ne kadar?"),
             ("🔒 Bakiyeleri Gizle", "Bakiyeleri gizle"),
