@@ -21,6 +21,14 @@ jobs:
         with:
           ref: fis-pdf-android
 
+      - name: Web ozellestirme aracini cek (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: _araclar
+          sparse-checkout: web_ozellestir.py
+          sparse-checkout-cone-mode: false
+
       - name: Python 3.12 kur
         uses: actions/setup-python@v5
         with:
@@ -35,8 +43,15 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           rm -rf build
+          mv _araclar /tmp/_araclar
           flet build web --yes --base-url finanskoc --no-rich-output -v
           ls -la build/web | head -50
+
+      - name: FinansKoc simgesi, yukleme ekrani ve paket inceltme
+        run: |
+          pip install pillow
+          python /tmp/_araclar/web_ozellestir.py build/web icon.png
+          ls -la build/web build/web/assets/app
 
       - name: Sayfa dosyalarini hazirla
         uses: actions/upload-pages-artifact@v3
