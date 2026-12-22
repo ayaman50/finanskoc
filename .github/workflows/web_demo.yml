@@ -1,0 +1,55 @@
+name: Web Demo (GitHub Pages)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Uygulama kodunu cek (fis-pdf-android)
+        uses: actions/checkout@v4
+        with:
+          ref: fis-pdf-android
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Flet kur
+        run: pip install "flet[all]==1.0.4" "flet-camera==1.0.4"
+
+      - name: Web surumunu derle
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          rm -rf build
+          flet build web --yes --base-url finanskoc --no-rich-output -v
+          ls -la build/web | head -50
+
+      - name: Sayfa dosyalarini hazirla
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: GitHub Pages'e yayinla
+        id: deployment
+        uses: actions/deploy-pages@v4
