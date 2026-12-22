@@ -10,6 +10,9 @@ import calendar
 import random
 
 import os
+import sys as _sys
+# Tarayıcıda (flet build web / Pyodide) çalışırken thread, soket ve alt süreç yoktur
+IS_PYODIDE = _sys.platform == "emscripten"
 
 # Veritabanı Dosyası (Android APK ve Masaüstü Tam Uyumlu - Her zaman uygulama klasörünü baz alır)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1416,6 +1419,12 @@ def main(page: ft.Page):
             return False
 
     def _run_bg(fn, *args):
+        if IS_PYODIDE:
+            try:
+                fn(*args)
+            except Exception:
+                pass
+            return
         try:
             if hasattr(page, "run_thread"):
                 page.run_thread(fn, *args)
@@ -9117,7 +9126,7 @@ window.onload = function() {
 
     _BRIDGE_TARGETS["receipt"] = process_receipt_file_path
     _BRIDGE_TARGETS["statement"] = process_statement_file_path
-    if not _BRIDGE_TARGETS.get("started"):
+    if not _BRIDGE_TARGETS.get("started") and not IS_PYODIDE:
         _BRIDGE_TARGETS["started"] = True
         import threading
         threading.Thread(target=_start_camera_and_pdf_bridge, daemon=True).start()
@@ -9140,7 +9149,9 @@ window.onload = function() {
 if __name__ == "__main__":
     import sys
 
-    if os.environ.get("FLET_PLATFORM") in ("android", "ios"):
+    if IS_PYODIDE:
+        ft.run(main)
+    elif os.environ.get("FLET_PLATFORM") in ("android", "ios"):
         if hasattr(ft, "app"):
             ft.app(target=main)
         elif hasattr(ft, "run"):
